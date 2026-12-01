@@ -3,17 +3,24 @@
 #include "otherarch/llmutils.h"
 
 #include "common.h"
+#include "chat.h"
 #include "sampling.h"
 #include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <regex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "src/llama-context.h"
@@ -51,6 +58,14 @@
 #include "audio_tokenizer_decoder.cpp"
 #include "audio_tokenizer_encoder.cpp"
 #include "coreml_code_predictor_stub.cpp"
+
+#include "engine/framework/io/json.h"
+#include "engine/framework/runtime/options.h"
+
+// Audio.cpp selective integration. The sync script generates this include
+// list from the model slices present in the vendored tree; the adapter below
+// remains family-agnostic as support expands.
+#include "kcpp_tts_registry_headers.inc"
 
 enum TTS_VER
 {
@@ -490,7 +505,7 @@ static int cts_offset = 151672;
 static int space_id = 151670;
 static int code_terminate_id = 151670;
 static int nthreads = 4;
-static int tts_max_len = 4096;
+static int tts_max_len = 8192;
 
 static std::string save_tts_audio_base64(const std::vector<float> & audio, int sample_rate, bool use_mp3)
 {
@@ -512,6 +527,61 @@ static bool is_qwen3tts_file = false;
 static qwen3_tts::Qwen3TTS qwen3tts_runner;
 extern bool qwen3tts_allowgpu;
 
+// llama.cpp/libmtmd TTS. These models use a llama backbone plus a gen-audio
+// projector (passed through KoboldCpp's historical --ttswavtokenizer slot).
+static bool is_llamacpp_tts = false;
+static llama_model * llamacpp_tts_model = nullptr;
+static llama_context * llamacpp_tts_ctx = nullptr;
+static mtmd::context_ptr llamacpp_tts_mctx;
+static common_chat_templates_ptr llamacpp_tts_templates;
+static std::unique_ptr<mtmd_helper::gen_audio> llamacpp_tts_generator;
+
+// Audio.cpp selective TTS integration
+struct audiocpp_tts_loader_entry {
+    const char * family;
+    std::shared_ptr<engine::runtime::IVoiceModelLoader> loader;
+};
+
+static const std::vector<audiocpp_tts_loader_entry> & audiocpp_tts_loaders()
+{
+    static const std::vector<audiocpp_tts_loader_entry> loaders = {
+#include "kcpp_tts_registry_loaders.inc"
+    };
+    return loaders;
+}
+
+static const audiocpp_tts_loader_entry * audiocpp_find_tts_loader(const std::string & family)
+{
+    for (const auto & entry : audiocpp_tts_loaders()) {
+        if (entry.family == family || entry.loader->family() == family) {
+            return &entry;
+        }
+        const auto aliases = entry.loader->family_aliases();
+        if (std::find(aliases.begin(), aliases.end(), family) != aliases.end()) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+static const audiocpp_tts_loader_entry * audiocpp_probe_tts_loader(const std::string & model_path)
+{
+    engine::runtime::ModelLoadRequest request;
+    request.model_path = model_path;
+    for (const auto & entry : audiocpp_tts_loaders()) {
+        if (entry.loader->can_load(request)) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+static bool is_audiocpp_tts = false;
+static std::string audiocpp_tts_family;
+static std::shared_ptr<engine::runtime::IVoiceModelLoader> audiocpp_tts_loader;
+static std::unique_ptr<engine::runtime::ILoadedVoiceModel> audiocpp_tts_model;
+static std::unique_ptr<engine::runtime::IVoiceTaskSession> audiocpp_tts_session;
+
 int total_tts_gens = 0;
 static std::string tts_executable_path = "";
 
@@ -532,10 +602,67 @@ bool ttstype_load_model(const tts_load_model_inputs inputs)
     std::string modelfile_ttc = inputs.ttc_model_filename;
     std::string modelfile_cts = inputs.cts_model_filename;
     detectedarch = gguf_get_model_arch(modelfile_ttc);
+    const std::string embedded_audiocpp_family = detectedarch == "audiocpp"
+        ? gguf_get_string(modelfile_ttc, "audiocpp.model_spec.family")
+        : "";
+
+    // Release a previously loaded libmtmd pipeline even when the replacement
+    // model uses one of the legacy TTS backends.
+    llamacpp_tts_generator.reset();
+    llamacpp_tts_templates.reset();
+    llamacpp_tts_mctx.reset();
+    if (llamacpp_tts_ctx != nullptr) {
+        llama_free(llamacpp_tts_ctx);
+        llamacpp_tts_ctx = nullptr;
+    }
+    if (llamacpp_tts_model != nullptr) {
+        llama_model_free(llamacpp_tts_model);
+        llamacpp_tts_model = nullptr;
+    }
 
     is_ttscpp_file = false;
     is_qwen3tts_file = false;
-    if (detectedarch=="qwen3-tts")
+    is_llamacpp_tts = false;
+    is_audiocpp_tts = false;
+    audiocpp_tts_family.clear();
+    audiocpp_tts_loader.reset();
+    audiocpp_tts_session.reset();
+    audiocpp_tts_model.reset();
+
+    // A gen-audio mmproj is an unambiguous marker for llama.cpp's TTS path.
+    // In particular, both the old TTS.cpp and new llama.cpp Kokoro backbones
+    // use general.architecture=kokoro, so the backbone metadata alone cannot
+    // distinguish them.
+    if (!modelfile_cts.empty()) {
+        is_llamacpp_tts = gguf_get_bool(modelfile_cts, "clip.has_gen_audio_encoder");
+    }
+
+    const audiocpp_tts_loader_entry * selected_audiocpp_loader = nullptr;
+    if (detectedarch == "audiocpp") {
+        selected_audiocpp_loader = audiocpp_find_tts_loader(embedded_audiocpp_family);
+    } else if (!detectedarch.empty()) {
+        // Some early Audio.cpp GGUFs used the family directly as the GGUF
+        // architecture rather than the generic audiocpp marker.
+        selected_audiocpp_loader = audiocpp_find_tts_loader(detectedarch);
+    } else if (!modelfile_ttc.empty()) {
+        // Audio.cpp packages may be directories or safetensors bundles rather
+        // than llama-style GGUFs, so architecture metadata is not sufficient.
+        selected_audiocpp_loader = audiocpp_probe_tts_loader(modelfile_ttc);
+    }
+    if (selected_audiocpp_loader != nullptr) {
+        is_audiocpp_tts = true;
+        audiocpp_tts_family = selected_audiocpp_loader->family;
+        audiocpp_tts_loader = selected_audiocpp_loader->loader;
+    }
+
+    if (is_llamacpp_tts) {
+        printf("\nLoading llama.cpp TTS Model: %s\nAudio Projector: %s\n",
+            modelfile_ttc.c_str(), modelfile_cts.c_str());
+    }
+    else if (is_audiocpp_tts) {
+        printf("\nLoading Audio.cpp %s Model: %s\n", audiocpp_tts_family.c_str(), modelfile_ttc.c_str());
+    }
+    else if (detectedarch=="qwen3-tts")
     {
         is_qwen3tts_file = true;
         printf("\nLoading Qwen3-TTS Model: %s, Arch: %s \n",modelfile_ttc.c_str(), detectedarch.c_str());
@@ -548,6 +675,10 @@ bool ttstype_load_model(const tts_load_model_inputs inputs)
             //setup kokoro IPA
             populate_kokoro_ipa_map(tts_executable_path);
         }
+    } else if (detectedarch == "audiocpp") {
+        printf("\nUnsupported Audio.cpp TTS family: %s\n",
+            embedded_audiocpp_family.empty() ? "<missing>" : embedded_audiocpp_family.c_str());
+        return false;
     }else{
         printf("\nLoading OuteTTS Model, OuteTTS: %s \nWavTokenizer: %s \n",modelfile_ttc.c_str(),modelfile_cts.c_str());
         if(modelfile_ttc=="" || modelfile_cts=="")
@@ -561,7 +692,155 @@ bool ttstype_load_model(const tts_load_model_inputs inputs)
     tts_max_len = inputs.ttsmaxlen;
 
     // tts init
-    if (is_ttscpp_file) {
+    if (is_llamacpp_tts) {
+        llama_model_params model_params = llama_model_default_params();
+        llama_context_params ctx_params = llama_context_default_params();
+        model_params.load_mode = LLAMA_LOAD_MODE_NONE;
+        model_params.n_gpu_layers = inputs.gpulayers;
+        model_params.split_mode = llama_split_mode::LLAMA_SPLIT_MODE_LAYER;
+        model_params.main_gpu = std::max(0, inputs.kcpp_main_gpu);
+        if (!devices_override.empty()) {
+            model_params.devices = devices_override.data();
+        }
+
+        ctx_params.n_ctx = 0; // use the backbone's trained context size
+        ctx_params.n_batch = 8192;
+        ctx_params.n_ubatch = 512;
+        ctx_params.n_threads = std::max(1, inputs.threads);
+        ctx_params.n_threads_batch = std::max(1, inputs.threads);
+        ctx_params.embeddings = true;
+        ctx_params.offload_kqv = inputs.gpulayers > 0;
+        ctx_params.flash_attn_type = inputs.flash_attention
+            ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        llamacpp_tts_model = llama_model_load_from_file(modelfile_ttc.c_str(), model_params);
+        if (llamacpp_tts_model == nullptr) {
+            printf("\nllama.cpp TTS Load Error: failed to load the backbone model.\n");
+            return false;
+        }
+        llamacpp_tts_ctx = llama_init_from_model(llamacpp_tts_model, ctx_params);
+        if (llamacpp_tts_ctx == nullptr) {
+            printf("\nllama.cpp TTS Load Error: failed to initialize the backbone context.\n");
+            llama_model_free(llamacpp_tts_model);
+            llamacpp_tts_model = nullptr;
+            return false;
+        }
+
+        mtmd_context_params mtmd_params = mtmd_context_params_default();
+        mtmd_params.use_gpu = inputs.gpulayers > 0;
+        mtmd_params.n_threads = std::max(1, inputs.threads);
+        mtmd_params.flash_attn_type = ctx_params.flash_attn_type;
+        llamacpp_tts_mctx.reset(mtmd_init_from_file(
+            modelfile_cts.c_str(), llamacpp_tts_model, mtmd_params));
+        if (!llamacpp_tts_mctx ||
+            mtmd_gen_audio_get_info(llamacpp_tts_mctx.get()).type == MTMD_GEN_AUDIO_TYPE_NONE) {
+            printf("\nllama.cpp TTS Load Error: the auxiliary model does not support audio generation.\n");
+            llamacpp_tts_mctx.reset();
+            llama_free(llamacpp_tts_ctx);
+            llamacpp_tts_ctx = nullptr;
+            llama_model_free(llamacpp_tts_model);
+            llamacpp_tts_model = nullptr;
+            return false;
+        }
+
+        llamacpp_tts_templates = common_chat_templates_init(llamacpp_tts_model, "");
+        llamacpp_tts_generator = std::make_unique<mtmd_helper::gen_audio>();
+        llamacpp_tts_generator->init(llamacpp_tts_ctx, llamacpp_tts_mctx.get());
+        if (!llamacpp_tts_generator->valid()) {
+            printf("\nllama.cpp TTS Load Error: no compatible audio generation pipeline.\n");
+            llamacpp_tts_generator.reset();
+            llamacpp_tts_templates.reset();
+            llamacpp_tts_mctx.reset();
+            llama_free(llamacpp_tts_ctx);
+            llamacpp_tts_ctx = nullptr;
+            llama_model_free(llamacpp_tts_model);
+            llamacpp_tts_model = nullptr;
+            return false;
+        }
+    }
+    else if (is_audiocpp_tts) {
+        try {
+            engine::runtime::ModelLoadRequest request;
+            request.model_path = modelfile_ttc;
+            request.family_hint = audiocpp_tts_family;
+            if (audiocpp_tts_family == "pocket_tts") {
+                // Audio.cpp's PocketTTS checkpoints are language-specific, but
+                // KoboldCpp's load ABI has no separate model-language field.
+                // Official packages carry the language in the GGUF/path name.
+                std::string normalized_path = modelfile_ttc;
+                std::transform(normalized_path.begin(), normalized_path.end(), normalized_path.begin(),
+                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                static const std::vector<std::string> pocket_languages = {
+                    "english", "french", "german", "italian", "portuguese", "spanish"};
+                const auto language = std::find_if(
+                    pocket_languages.begin(), pocket_languages.end(), [&](const std::string & candidate) {
+                        return normalized_path.find(candidate) != std::string::npos;
+                    });
+                request.options["pocket_tts.language"] = language != pocket_languages.end()
+                    ? *language : "english";
+            }
+            audiocpp_tts_model = audiocpp_tts_loader->load(request);
+            engine::runtime::SessionOptions options;
+            options.backend.type = inputs.gpulayers > 0
+                ? engine::core::BackendType::BestAvailable
+                : engine::core::BackendType::Cpu;
+            if (audiocpp_tts_family == "vibevoice" &&
+                options.backend.type == engine::core::BackendType::BestAvailable) {
+                // VibeVoice validates the requested backend before Audio.cpp's
+                // BestAvailable path gets a chance to resolve it. Convert the
+                // loaded ggml registry name to the concrete backend it expects.
+                options.backend.type = engine::core::BackendType::Cpu;
+                const auto devices = engine::core::list_backend_devices();
+                for (const auto & device : devices) {
+                    if (device.backend == "CUDA") {
+                        options.backend.type = engine::core::BackendType::Cuda;
+                        break;
+                    }
+                    if (device.backend == "ROCm") {
+                        options.backend.type = engine::core::BackendType::Hip;
+                        break;
+                    }
+                    if (device.backend == "Vulkan") {
+                        options.backend.type = engine::core::BackendType::Vulkan;
+                        break;
+                    }
+                    if (device.backend == "MTL") {
+                        options.backend.type = engine::core::BackendType::Metal;
+                        break;
+                    }
+                }
+            }
+            if (audiocpp_tts_family == "kitten_tts2" && inputs.gpulayers > 0) {
+                const auto devices = engine::core::list_backend_devices();
+                const bool has_vulkan = std::any_of(devices.begin(), devices.end(), [](const auto & device) {
+                    return device.backend == "Vulkan";
+                });
+                if (has_vulkan) {
+                    // kcpp: Kitten TTS 2's hybrid-Q4 language model produces
+                    // non-finite logits with ggml-vulkan. Keep this fallback at
+                    // the session boundary so every Kitten component runs on
+                    // the known-good CPU path; CUDA and CPU builds are unchanged.
+                    options.backend.type = engine::core::BackendType::Cpu;
+                    printf("Audio.cpp kitten_tts2: Vulkan is not supported; using CPU instead.\n");
+                }
+            }
+            options.backend.device = std::max(0, inputs.kcpp_main_gpu);
+            options.backend.threads = std::max(1, inputs.threads);
+            if (audiocpp_tts_family == "qwen3_tts" && inputs.flash_attention) {
+                options.options["qwen3_tts.perf_mode"] = "flash_attention";
+            }
+            audiocpp_tts_session = audiocpp_tts_model->create_task_session(
+                {engine::runtime::VoiceTaskKind::Tts, engine::runtime::RunMode::Offline},
+                options);
+        } catch (const std::exception & error) {
+            printf("\nAudio.cpp %s Load Error: %s\n", audiocpp_tts_family.c_str(), error.what());
+            audiocpp_tts_session.reset();
+            audiocpp_tts_model.reset();
+            audiocpp_tts_loader.reset();
+            return false;
+        }
+    }
+    else if (is_ttscpp_file) {
         ttscpp_config = new generation_configuration("am_echo", 25, 1.0, 1.0, true, "", 1600, 1.0);
         ttscpp_runner = runner_from_file(modelfile_ttc, inputs.threads, ttscpp_config, true);
         if (ttscpp_runner == nullptr) {
@@ -727,6 +1006,7 @@ static tts_generation_outputs ttstype_generate_ttscpp(const tts_generation_input
         std::vector<float> wavdat = std::vector(response_data.data, response_data.data + response_data.n_outputs);
         //audio_post_clean(wavdat);
         last_generated_audio = save_tts_audio_base64(wavdat, ttscpp_runner->sampling_rate, inputs.use_mp3);
+        printf("TTS Request complete.\n");
         output.data = last_generated_audio.c_str();
         output.status = 1;
         last_generation_settings_audio_seed = 0;
@@ -1023,7 +1303,7 @@ static tts_generation_outputs ttstype_generate_outetts(const tts_generation_inpu
 
     // main loop
     n_decode = 0;
-    n_predict = tts_max_len; //max 4096 tokens
+    n_predict = 4096; //max 4096 tokens
 
     while (n_decode <= n_predict)
     {
@@ -1139,10 +1419,10 @@ static tts_generation_outputs ttstype_generate_outetts(const tts_generation_inpu
             return output;
         }
 
-        last_generated_audio = save_tts_audio_base64(audio, t_sr, inputs.use_mp3);
         ttstime = timer_check();
-
         printf("\nTTS Generated %d audio tokens in %.2fs.\n",(int) codes.size(),ttstime);
+        last_generated_audio = save_tts_audio_base64(audio, t_sr, inputs.use_mp3);
+        printf("TTS Request complete.\n");
 
         output.data = last_generated_audio.c_str();
         output.status = 1;
@@ -1152,6 +1432,208 @@ static tts_generation_outputs ttstype_generate_outetts(const tts_generation_inpu
         last_generation_settings_prompt = std::string(prompt);
         total_tts_gens += 1;
 
+        return output;
+    }
+}
+
+static tts_generation_outputs ttstype_generate_llamacpp(const tts_generation_inputs inputs)
+{
+    tts_generation_outputs output;
+    output.data = "";
+    output.status = 0;
+    if (!llamacpp_tts_model || !llamacpp_tts_ctx || !llamacpp_tts_mctx ||
+        !llamacpp_tts_generator || !llamacpp_tts_generator->valid()) {
+        printf("\nWarning: llama.cpp TTS is not initialized.\n");
+        return output;
+    }
+
+    try {
+        std::string text = inputs.prompt != nullptr ? inputs.prompt : "";
+        if (tts_max_len > 0) {
+            text = TruncateToFirstNumberWords(text, tts_max_len);
+        }
+        std::string language = inputs.language != nullptr ? inputs.language : "";
+        std::string requested_voice = inputs.custom_speaker_voice != nullptr
+            ? inputs.custom_speaker_voice : "";
+        const auto info = mtmd_gen_audio_get_info(llamacpp_tts_mctx.get());
+        if (info.type == MTMD_GEN_AUDIO_TYPE_KOKORO &&
+            (language == "en" || language == "auto")) {
+            // Kokoro distinguishes en-us/en-gb and otherwise infers English
+            // from the selected voice. KoboldCpp's API default is plain "en".
+            language.clear();
+        }
+
+        mtmd::bitmap_ptr speaker;
+        const bool supports_reference_audio =
+            info.type == MTMD_GEN_AUDIO_TYPE_QWEN3TTS ||
+            info.type == MTMD_GEN_AUDIO_TYPE_POCKETTTS ||
+            info.type == MTMD_GEN_AUDIO_TYPE_CHATTERBOX ||
+            info.type == MTMD_GEN_AUDIO_TYPE_DRAMA3 ||
+            info.type == MTMD_GEN_AUDIO_TYPE_ZONOS3 ||
+            info.type == MTMD_GEN_AUDIO_TYPE_FISH_S2 ||
+            info.type == MTMD_GEN_AUDIO_TYPE_VOXCPM2;
+        const std::string encoded_reference = inputs.reference_audio != nullptr
+            ? inputs.reference_audio : "";
+        if (!encoded_reference.empty() && supports_reference_audio) {
+            const auto media = kcpp_base64_decode(encoded_reference);
+            const auto wrapper = mtmd_helper_bitmap_init_from_buf(
+                llamacpp_tts_mctx.get(), media.data(), media.size(), false,
+                mtmd_helper_init_opt_default());
+            if (wrapper.video_ctx != nullptr) {
+                mtmd_helper_video_free(wrapper.video_ctx);
+            }
+            if (wrapper.bitmap == nullptr || !mtmd_bitmap_is_audio(wrapper.bitmap)) {
+                if (wrapper.bitmap != nullptr) {
+                    mtmd_bitmap_free(wrapper.bitmap);
+                }
+                throw std::runtime_error("could not decode the reference audio");
+            }
+            speaker.reset(wrapper.bitmap);
+        }
+
+        std::string selected_voice;
+        if (info.n_voices > 0 && !speaker) {
+            for (int32_t i = 0; i < info.n_voices; ++i) {
+                const char * name = mtmd_gen_audio_voice_name(llamacpp_tts_mctx.get(), i);
+                if (name != nullptr && requested_voice == name) {
+                    selected_voice = name;
+                    break;
+                }
+            }
+            if (selected_voice.empty() && !requested_voice.empty()) {
+                const std::string suffix = "_" + requested_voice;
+                for (int32_t i = 0; i < info.n_voices; ++i) {
+                    const char * name = mtmd_gen_audio_voice_name(llamacpp_tts_mctx.get(), i);
+                    const std::string candidate = name != nullptr ? name : "";
+                    if (candidate.size() > suffix.size() &&
+                        candidate.compare(candidate.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                        selected_voice = candidate;
+                        break;
+                    }
+                }
+            }
+            if (selected_voice.empty() && info.type == MTMD_GEN_AUDIO_TYPE_KOKORO &&
+                inputs.speaker_seed >= 1 && inputs.speaker_seed <= 5) {
+                static const std::vector<std::string> legacy_kokoro_voices = {
+                    "am_echo", "af_heart", "af_nicole", "bm_fable", "bf_isabella"};
+                const std::string & legacy_voice = legacy_kokoro_voices[inputs.speaker_seed - 1];
+                for (int32_t i = 0; i < info.n_voices; ++i) {
+                    const char * name = mtmd_gen_audio_voice_name(llamacpp_tts_mctx.get(), i);
+                    if (name != nullptr && legacy_voice == name) {
+                        selected_voice = name;
+                        break;
+                    }
+                }
+            }
+            if (selected_voice.empty()) {
+                const int64_t seed = std::max(1, inputs.speaker_seed);
+                const int32_t index = static_cast<int32_t>((seed - 1) % info.n_voices);
+                const char * name = mtmd_gen_audio_voice_name(llamacpp_tts_mctx.get(), index);
+                if (name != nullptr) {
+                    selected_voice = name;
+                }
+            }
+            speaker.reset(mtmd_gen_audio_get_voice(
+                llamacpp_tts_mctx.get(), selected_voice.c_str()));
+            if (!speaker) {
+                throw std::runtime_error("could not select a model voice");
+            }
+        }
+
+        std::string prompt = common_chat_get_tts_prompt(
+            llamacpp_tts_templates.get(), text, language, selected_voice,
+            [&](const std::string & word) {
+                char buf[512];
+                return mtmd_gen_audio_g2p(llamacpp_tts_mctx.get(), word.c_str(), buf, sizeof(buf)) > 0
+                    ? std::string(buf) : std::string();
+            });
+        if (prompt.empty()) {
+            prompt = text;
+        }
+
+        int audio_seed = inputs.audio_seed;
+        if (audio_seed <= 0 || static_cast<uint32_t>(audio_seed) == UINT32_MAX) {
+            audio_seed = static_cast<int>(static_cast<uint32_t>(time(nullptr)) % 1000000U);
+        }
+        common_params_sampling sampling;
+        sampling.seed = static_cast<uint32_t>(audio_seed);
+        common_sampler_ptr sampler(common_sampler_init(llamacpp_tts_model, sampling));
+        if (!sampler) {
+            throw std::runtime_error("could not initialize the sampler");
+        }
+
+        mtmd_helper::gen_audio::inp inp;
+        inp.set_prompt(std::move(prompt));
+        inp.set_lang(language);
+        inp.set_speaker_ref(std::move(speaker));
+        std::string reference_text = inputs.reference_text != nullptr ? inputs.reference_text : "";
+        if (reference_text.empty() && inputs.custom_speaker_text != nullptr) {
+            reference_text = inputs.custom_speaker_text;
+        }
+        inp.set_speaker_ref_text(std::move(reference_text));
+        inp.data.seq_id = 0;
+        inp.data.seed = static_cast<uint32_t>(audio_seed);
+        inp.data.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+
+        if (!tts_is_quiet) {
+            printf("\nTTS Generating with llama.cpp%s%s...",
+                selected_voice.empty() ? "" : " voice ", selected_voice.c_str());
+        }
+        timer_start();
+        if (llamacpp_tts_generator->set_input(inp.get()) != 0) {
+            throw std::runtime_error("set_input failed");
+        }
+        for (;;) {
+            const int32_t remaining = llamacpp_tts_generator->step_prompt(
+                static_cast<int32_t>(llama_n_batch(llamacpp_tts_ctx)));
+            if (remaining < 0) {
+                throw std::runtime_error("prompt processing failed");
+            }
+            if (remaining == 0) {
+                break;
+            }
+        }
+
+        llama_token sampled = common_sampler_sample(sampler.get(), llamacpp_tts_ctx, -1);
+        common_sampler_accept(sampler.get(), sampled, true);
+        const float * h_state = llama_get_embeddings_ith(llamacpp_tts_ctx, -1);
+        bool stop = false;
+        int n_frames = 0;
+        const int max_frames = llamacpp_tts_generator->max_frames(0);
+        while (!stop && n_frames < max_frames) {
+            const float * h_next = nullptr;
+            if (llamacpp_tts_generator->step_gen(sampled, h_state, &h_next, &stop) != 0) {
+                throw std::runtime_error("audio frame generation failed");
+            }
+            if (h_next == nullptr) {
+                break;
+            }
+            ++n_frames;
+            h_state = h_next;
+            sampled = common_sampler_sample(sampler.get(), llamacpp_tts_ctx, -1);
+            common_sampler_accept(sampler.get(), sampled, true);
+        }
+
+        int32_t sample_rate = 0;
+        const char * data = nullptr;
+        size_t data_len = 0;
+        if (llamacpp_tts_generator->get_output(&sample_rate, &data, &data_len) != 0 ||
+            data == nullptr || data_len == 0 || data_len % sizeof(float) != 0) {
+            throw std::runtime_error("audio output failed");
+        }
+        const float * pcm = reinterpret_cast<const float *>(data);
+        std::vector<float> audio(pcm, pcm + data_len / sizeof(float));
+        last_generated_audio = save_tts_audio_base64(audio, sample_rate, inputs.use_mp3);
+        printf("\nTTS Generated audio in %.2fs.\nTTS Request complete.\n", timer_check());
+        output.data = last_generated_audio.c_str();
+        output.status = 1;
+        last_generation_settings_audio_seed = audio_seed;
+        last_generation_settings_speaker_seed = inputs.speaker_seed;
+        last_generation_settings_prompt = text;
+        total_tts_gens += 1;
+        return output;
+    } catch (const std::exception & error) {
+        printf("\nllama.cpp TTS Generation Error: %s\n", error.what());
         return output;
     }
 }
@@ -1251,6 +1733,7 @@ static tts_generation_outputs ttstype_generate_qwen3tts(const tts_generation_inp
         ttstime = timer_check();
         printf("\nTTS Generated audio in %.2fs.\n",ttstime);
         last_generated_audio = save_tts_audio_base64(result.audio, result.sample_rate, inputs.use_mp3);
+        printf("TTS Request complete.\n");
         output.data = last_generated_audio.c_str();
         output.status = 1;
         last_generation_settings_audio_seed = inputs.audio_seed;
@@ -1262,9 +1745,460 @@ static tts_generation_outputs ttstype_generate_qwen3tts(const tts_generation_inp
     }
 }
 
+static const std::map<std::string, std::string> & kitten_tts_voice_aliases()
+{
+    static const std::map<std::string, std::string> aliases = {
+        {"kobo", "Frank"},
+        {"cheery", "Rosie"},
+        {"sleepy", "Willow"},
+        {"shouty", "Otis"},
+        {"chatty", "Iris"},
+    };
+    return aliases;
+}
+
+static void parse_audiocpp_request_options(
+    const tts_generation_inputs & inputs,
+    std::unordered_map<std::string, std::string> & options,
+    std::string * requested_voice = nullptr)
+{
+    const std::string json = inputs.audiocpp_extra_params_json != nullptr
+        ? inputs.audiocpp_extra_params_json : "";
+    if (json.empty()) {
+        return;
+    }
+    const auto parsed = engine::io::json::parse(json);
+    if (!parsed.is_object()) {
+        throw std::runtime_error("Audio.cpp request options must be a JSON object");
+    }
+    for (const auto & [key, value] : parsed.as_object()) {
+        if (key == "__kcpp_voice") {
+            if (requested_voice != nullptr && value.is_string()) {
+                *requested_voice = value.as_string();
+            }
+        } else if (value.is_string()) {
+            options[key] = value.as_string();
+        } else if (value.is_number()) {
+            options[key] = engine::io::json::stringify_number(value.as_number());
+        } else if (value.is_bool()) {
+            options[key] = value.as_bool() ? "true" : "false";
+        }
+    }
+}
+
+static bool audiocpp_requires_reference_text(const tts_generation_inputs & inputs)
+{
+    if (!is_audiocpp_tts || inputs.reference_audio == nullptr || inputs.reference_audio[0] == '\0' ||
+        (inputs.reference_text != nullptr && inputs.reference_text[0] != '\0') ||
+        (inputs.custom_speaker_text != nullptr && inputs.custom_speaker_text[0] != '\0')) {
+        return false;
+    }
+
+    std::unordered_map<std::string, std::string> options;
+    std::string requested_voice;
+    parse_audiocpp_request_options(inputs, options, &requested_voice);
+
+    if (audiocpp_tts_family == "kitten_tts2") {
+        std::transform(requested_voice.begin(), requested_voice.end(), requested_voice.begin(),
+            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (kitten_tts_voice_aliases().find(requested_voice) != kitten_tts_voice_aliases().end()) {
+            return false;
+        }
+    }
+    if (audiocpp_tts_family == "breeze_tts" || audiocpp_tts_family == "fish_audio" ||
+        audiocpp_tts_family == "kitten_tts2" || audiocpp_tts_family == "omnivoice") {
+        return true;
+    }
+    if (audiocpp_tts_family == "cosyvoice3") {
+        const auto mode = options.find("template_name");
+        return mode != options.end() && mode->second == "zero_shot";
+    }
+    if (audiocpp_tts_family == "qwen3_tts") {
+        const auto mode = options.find("x_vector_only_mode");
+        return mode != options.end() &&
+            !engine::runtime::parse_bool_option(mode->second, "x_vector_only_mode");
+    }
+    return false;
+}
+
+bool ttstype_requires_reference_text(const tts_generation_inputs inputs)
+{
+    try {
+        return audiocpp_requires_reference_text(inputs);
+    } catch (...) {
+        return false;
+    }
+}
+
+static tts_generation_outputs ttstype_generate_audiocpp(const tts_generation_inputs inputs)
+{
+    tts_generation_outputs output;
+    auto * offline = audiocpp_tts_session
+        ? dynamic_cast<engine::runtime::IOfflineVoiceTaskSession *>(audiocpp_tts_session.get())
+        : nullptr;
+    if (offline == nullptr) {
+        printf("\nWarning: Audio.cpp %s is not initialized.\n", audiocpp_tts_family.c_str());
+        output.data = "";
+        output.status = 0;
+        return output;
+    }
+
+    try {
+        std::string prompt = inputs.prompt != nullptr ? inputs.prompt : "";
+        if (tts_max_len > 0) {
+            prompt = TruncateToFirstNumberWords(prompt, tts_max_len);
+        }
+
+        engine::runtime::TaskRequest request;
+        engine::runtime::Transcript transcript;
+        transcript.text = std::move(prompt);
+        transcript.language = inputs.language != nullptr ? inputs.language : "";
+        request.text_input = std::move(transcript);
+
+        if (audiocpp_tts_family == "vibevoice") {
+            // VibeVoice requires speaker-labelled lines even for one speaker.
+            // Preserve explicitly labelled podcast/dialogue prompts verbatim.
+            static const std::regex speaker_line(
+                R"((^|[\r\n])Speaker\s+[0-9]+\s*:)", std::regex::icase);
+            if (!std::regex_search(request.text_input->text, speaker_line)) {
+                request.text_input->text.insert(0, "Speaker 1: ");
+            }
+        }
+
+        std::string audiocpp_requested_voice;
+        bool audiocpp_named_voice_alias = false;
+        std::string audiocpp_applied_instruction;
+        parse_audiocpp_request_options(inputs, request.options, &audiocpp_requested_voice);
+
+        if (audiocpp_tts_family == "fish_audio") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            const auto first = std::find_if_not(instruction.begin(), instruction.end(),
+                [](unsigned char ch) { return std::isspace(ch); });
+            const auto last = std::find_if_not(instruction.rbegin(), instruction.rend(),
+                [](unsigned char ch) { return std::isspace(ch); }).base();
+            instruction = first < last ? std::string(first, last) : "";
+            if (!instruction.empty()) {
+                // Fish S2 Pro consumes free-form delivery instructions as
+                // leading bracket tags in the transcript itself.
+                if (instruction.front() != '[' || instruction.back() != ']') {
+                    instruction = "[" + instruction + "]";
+                }
+                audiocpp_applied_instruction = instruction;
+                request.text_input->text.insert(0, instruction + " ");
+            }
+        } else if (audiocpp_tts_family == "voxcpm2") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            const auto first = std::find_if_not(instruction.begin(), instruction.end(),
+                [](unsigned char ch) { return std::isspace(ch); });
+            const auto last = std::find_if_not(instruction.rbegin(), instruction.rend(),
+                [](unsigned char ch) { return std::isspace(ch); }).base();
+            instruction = first < last ? std::string(first, last) : "";
+            if (!instruction.empty()) {
+                // VoxCPM2's native voice-design convention is a parenthesized
+                // style description directly before the spoken transcript.
+                if (instruction.front() != '(' || instruction.back() != ')') {
+                    instruction = "(" + instruction + ")";
+                }
+                audiocpp_applied_instruction = instruction;
+                request.text_input->text.insert(0, instruction);
+            }
+        } else if (audiocpp_tts_family == "supertonic") {
+            std::string voice = inputs.custom_speaker_voice != nullptr
+                ? inputs.custom_speaker_voice : "";
+            std::transform(voice.begin(), voice.end(), voice.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::toupper(ch));
+            });
+            const bool named_preset = voice.size() == 2 &&
+                (voice[0] == 'M' || voice[0] == 'F') && voice[1] >= '1' && voice[1] <= '5';
+            if (!named_preset) {
+                // The shared API also passes aliases such as "alloy" here.
+                // Supertonic itself only accepts its ten built-in ids.
+                voice.clear();
+            }
+            if (voice.empty() && inputs.speaker_seed >= 1 && inputs.speaker_seed <= 10) {
+                static const char * preset_voices[] = {
+                    "M1", "F2", "F3", "M5", "F5",
+                    "M2", "M3", "M4", "F1", "F4",
+                };
+                voice = preset_voices[inputs.speaker_seed - 1];
+            }
+            engine::runtime::VoiceReference reference;
+            if (!voice.empty()) {
+                reference.cached_voice_id = std::move(voice);
+                engine::runtime::VoiceCondition condition;
+                condition.speaker = std::move(reference);
+                request.voice = std::move(condition);
+            }
+        } else if (audiocpp_tts_family == "maya1") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            const bool supplied_instruction = !instruction.empty();
+            if (instruction.empty()) {
+                instruction = "A clear, natural, expressive voice.";
+            } else {
+                // Maya1's description and utterance share one token stream.
+                // Unterminated descriptions can leak into the spoken content,
+                // especially for short utterances. Keep the XML-like wrapper
+                // intact and give the description an explicit sentence end.
+                while (!instruction.empty() && std::isspace(
+                        static_cast<unsigned char>(instruction.back()))) {
+                    instruction.pop_back();
+                }
+                std::replace(instruction.begin(), instruction.end(), '"', '\'');
+                if (!instruction.empty() && instruction.back() != '.' &&
+                    instruction.back() != '!' && instruction.back() != '?') {
+                    instruction.push_back('.');
+                }
+            }
+            if (supplied_instruction) {
+                audiocpp_applied_instruction = instruction;
+            }
+            request.options["instruct"] = std::move(instruction);
+        } else if (audiocpp_tts_family == "cosyvoice3") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            if (!instruction.empty()) {
+                audiocpp_applied_instruction = instruction;
+                request.options["instruct"] = std::move(instruction);
+            }
+            // Natural-language instructions select the matching upstream
+            // prompt automatically unless the caller explicitly chose a
+            // zero-shot or cross-lingual template. This also covers callers
+            // that supplied `instruct` directly in the Audio.cpp options.
+            if (request.options.find("instruct") != request.options.end() &&
+                request.options.find("template_name") == request.options.end()) {
+                request.options["template_name"] = "instruct";
+            }
+        } else if (audiocpp_tts_family == "breeze_tts") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            if (!instruction.empty()) {
+                audiocpp_applied_instruction = instruction;
+                request.options["instruct"] = std::move(instruction);
+            }
+        } else if (audiocpp_tts_family == "ming3_tts") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            if (!instruction.empty()) {
+                audiocpp_applied_instruction = instruction;
+                request.options["instruct"] = std::move(instruction);
+                // The shared instruction field means unrestricted delivery
+                // control for Ming. Preserve an explicit template override so
+                // callers can still select voice_design or structured modes.
+                if (request.options.find("template_name") == request.options.end()) {
+                    request.options["template_name"] = "freeform";
+                }
+            }
+        } else if (audiocpp_tts_family == "omnivoice") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            if (!instruction.empty()) {
+                audiocpp_applied_instruction = instruction;
+                request.options["instruct"] = std::move(instruction);
+            }
+        } else if (audiocpp_tts_family == "qwen3_tts") {
+            std::string instruction = inputs.speaker_instruction != nullptr
+                ? inputs.speaker_instruction : "";
+            if (!instruction.empty()) {
+                audiocpp_applied_instruction = instruction;
+                request.options["instruct"] = std::move(instruction);
+            }
+
+            // CustomVoice checkpoints use one of nine packaged speakers. Base
+            // and VoiceDesign checkpoints safely ignore this option, so the
+            // embedded model variant remains the sole mode selector.
+            if (request.options.find("voice_id") == request.options.end()) {
+                std::string voice = std::move(audiocpp_requested_voice);
+                std::transform(voice.begin(), voice.end(), voice.begin(),
+                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (voice.size() > 4 && voice.substr(voice.size() - 4) == ".wav") {
+                    voice.resize(voice.size() - 4);
+                }
+                static const std::vector<std::string> qwen3_custom_voices = {
+                    "aiden", "serena", "ono_anna", "ryan", "sohee",
+                    "eric", "dylan", "vivian", "uncle_fu",
+                };
+                const auto named_voice = std::find(
+                    qwen3_custom_voices.begin(), qwen3_custom_voices.end(), voice);
+                if (named_voice != qwen3_custom_voices.end()) {
+                    request.options["voice_id"] = *named_voice;
+                } else if (inputs.speaker_seed >= 1 &&
+                           inputs.speaker_seed <= static_cast<int>(qwen3_custom_voices.size())) {
+                    request.options["voice_id"] = qwen3_custom_voices[inputs.speaker_seed - 1];
+                }
+            }
+        } else if (audiocpp_tts_family == "neutts") {
+            std::string voice = std::move(audiocpp_requested_voice);
+            std::transform(voice.begin(), voice.end(), voice.begin(),
+                [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            static const std::map<std::string, std::string> kcpp_voice_aliases = {
+                {"kobo", "paul"},
+                {"cheery", "emily"},
+                {"sleepy", "sophie"},
+                {"shouty", "steven"},
+                {"chatty", "jo"},
+            };
+            static const std::vector<std::string> built_in_voices = {
+                "dave", "emily", "greta", "jo", "juliette",
+                "mateo", "paul", "sophie", "steven",
+            };
+            if (const auto alias = kcpp_voice_aliases.find(voice);
+                alias != kcpp_voice_aliases.end()) {
+                voice = alias->second;
+            }
+            if (std::find(built_in_voices.begin(), built_in_voices.end(), voice) !=
+                built_in_voices.end()) {
+                request.options["voice_id"] = std::move(voice);
+            }
+        } else if (audiocpp_tts_family == "kitten_tts2") {
+            std::string voice = std::move(audiocpp_requested_voice);
+            static const std::vector<std::string> generic_voice_aliases = {
+                "", "alloy", "onyx", "echo", "nova", "shimmer", "random", "instruct",
+            };
+            std::string normalized_voice = voice;
+            std::transform(normalized_voice.begin(), normalized_voice.end(), normalized_voice.begin(),
+                [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            const auto & aliases = kitten_tts_voice_aliases();
+            if (const auto alias = aliases.find(normalized_voice); alias != aliases.end()) {
+                voice = alias->second;
+                // These names also exist in KoboldCpp's embedded Qwen voice
+                // bank. For Kitten they select prepared voices, not the
+                // embedded reference clips used by cloning models.
+                audiocpp_named_voice_alias = true;
+            }
+            if (std::find(generic_voice_aliases.begin(), generic_voice_aliases.end(), normalized_voice) ==
+                generic_voice_aliases.end()) {
+                request.options["voice_id"] = std::move(voice);
+            }
+        }
+
+        if (!audiocpp_applied_instruction.empty() && !tts_is_quiet) {
+            printf("\nApply VoiceDesign Instruction: %s",
+                audiocpp_applied_instruction.c_str());
+        }
+
+        const bool accepts_reference_audio = audiocpp_tts_family == "fish_audio" ||
+            audiocpp_tts_family == "chatterbox" || audiocpp_tts_family == "kitten_tts2" ||
+            audiocpp_tts_family == "cosyvoice3" || audiocpp_tts_family == "pocket_tts" ||
+            audiocpp_tts_family == "vibevoice" || audiocpp_tts_family == "voxcpm2" ||
+            audiocpp_tts_family == "voxcpm1" || audiocpp_tts_family == "omnivoice" ||
+            audiocpp_tts_family == "breeze_tts" || audiocpp_tts_family == "ming3_tts" ||
+            audiocpp_tts_family == "qwen3_tts";
+        if (accepts_reference_audio) {
+            std::string encoded_audio = inputs.reference_audio != nullptr
+                ? inputs.reference_audio : "";
+            if (audiocpp_tts_family == "kitten_tts2" && audiocpp_named_voice_alias) {
+                encoded_audio.clear();
+            }
+            if (!encoded_audio.empty()) {
+                const auto media = kcpp_base64_decode(encoded_audio);
+                std::vector<float> samples;
+                const int reference_sample_rate =
+                    (audiocpp_tts_family == "fish_audio" || audiocpp_tts_family == "ming3_tts") ? 44100 :
+                    (audiocpp_tts_family == "voxcpm2" || audiocpp_tts_family == "voxcpm1"
+                        ? 16000 : 24000);
+                if (media.empty() || !kcpp_decode_audio_from_buf(
+                        media.data(), media.size(), reference_sample_rate, samples) || samples.empty()) {
+                    throw std::runtime_error(audiocpp_tts_family + " could not decode the reference audio");
+                }
+                std::string reference_text = inputs.reference_text != nullptr
+                    ? inputs.reference_text : "";
+                if (reference_text.empty() && inputs.custom_speaker_text != nullptr) {
+                    reference_text = inputs.custom_speaker_text;
+                }
+                if (reference_text.empty() && audiocpp_requires_reference_text(inputs)) {
+                    throw std::runtime_error(
+                        audiocpp_tts_family + " voice cloning requires reference_text");
+                }
+                if (audiocpp_tts_family == "cosyvoice3") {
+                    const auto template_option = request.options.find("template_name");
+                    if (template_option == request.options.end()) {
+                        // CosyVoice3's upstream default is zero-shot, but an
+                        // empty prompt transcript makes its AR model terminate
+                        // immediately or emit unusable tokens. Transcript-free
+                        // voice selections use the supported cross-lingual
+                        // cloning template instead.
+                        request.options["template_name"] = reference_text.empty()
+                            ? "cross_lingual" : "zero_shot";
+                    }
+                }
+                if (audiocpp_tts_family == "qwen3_tts" && reference_text.empty() &&
+                    request.options.find("x_vector_only_mode") == request.options.end()) {
+                    // Base checkpoints normally use ICL audio codes plus the
+                    // exact transcript. Audio.cpp's supported speaker-vector
+                    // path is the intended transcript-free fallback.
+                    request.options["x_vector_only_mode"] = "true";
+                }
+                engine::runtime::VoiceReference reference;
+                reference.audio = engine::runtime::AudioBuffer{
+                    reference_sample_rate, 1, std::move(samples)};
+                engine::runtime::VoiceCondition condition;
+                condition.speaker = std::move(reference);
+                request.voice = std::move(condition);
+                if (!tts_is_quiet) {
+                    printf("\nUsing reference voice%s...",
+                        reference_text.empty() ? "" : " with transcript");
+                }
+                if (!reference_text.empty() && audiocpp_tts_family != "pocket_tts" &&
+                    audiocpp_tts_family != "vibevoice") {
+                    request.options["reference_text"] = std::move(reference_text);
+                }
+            }
+        }
+        int audio_seed = inputs.audio_seed;
+        if (audio_seed <= 0 || static_cast<uint32_t>(audio_seed) == UINT32_MAX) {
+            audio_seed = static_cast<int>(static_cast<uint32_t>(time(nullptr)) % 1000000U);
+        }
+        request.options["seed"] = std::to_string(static_cast<uint32_t>(audio_seed));
+
+        if (!tts_is_quiet) {
+            printf("\nTTS Generating with Audio.cpp %s...", audiocpp_tts_family.c_str());
+        }
+        timer_start();
+        audiocpp_tts_session->prepare(engine::runtime::build_preparation_request(request));
+        auto result = offline->run(request);
+        if (!result.audio_output.has_value() || result.audio_output->samples.empty()) {
+            throw std::runtime_error(audiocpp_tts_family + " produced no audio");
+        }
+        if (result.audio_output->channels != 1) {
+            throw std::runtime_error(audiocpp_tts_family + " returned non-mono audio");
+        }
+
+        const double elapsed = timer_check();
+        printf("\nTTS Generated audio in %.2fs.\n", elapsed);
+        last_generated_audio = save_tts_audio_base64(
+            result.audio_output->samples,
+            result.audio_output->sample_rate,
+            inputs.use_mp3);
+        printf("TTS Request complete.\n");
+        output.data = last_generated_audio.c_str();
+        output.status = 1;
+        last_generation_settings_audio_seed = audio_seed;
+        last_generation_settings_speaker_seed = inputs.speaker_seed;
+        last_generation_settings_prompt = request.text_input->text;
+        total_tts_gens += 1;
+        return output;
+    } catch (const std::exception & error) {
+        printf("\nAudio.cpp %s Generation Error: %s\n", audiocpp_tts_family.c_str(), error.what());
+        output.data = "";
+        output.status = 0;
+        return output;
+    }
+}
+
 tts_generation_outputs ttstype_generate(const tts_generation_inputs inputs)
 {
-    if (is_ttscpp_file)
+    if (is_llamacpp_tts)
+    {
+        return ttstype_generate_llamacpp(inputs);
+    }
+    else if (is_audiocpp_tts)
+    {
+        return ttstype_generate_audiocpp(inputs);
+    }
+    else if (is_ttscpp_file)
     {
         return ttstype_generate_ttscpp(inputs);
     }
