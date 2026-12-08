@@ -11051,28 +11051,28 @@ def show_gui():
                     print(f"Auto Selected HIP Backend (flag={cpusupport})\n")
                     found_new_backend = True
             elif exitcounter < 100 and (1 in VKIsDGPU) and runmode_untouched:
-                    for i in range(0,len(VKIsDGPU)):
-                        if VKIsDGPU[i]==1:
-                            if cpusupport<1 and "Use Vulkan" in runopts:
-                                runopts_var.set("Use Vulkan")
+                for i in range(0,len(VKIsDGPU)):
+                    if VKIsDGPU[i]==1:
+                        if cpusupport<1 and "Use Vulkan" in runopts:
+                            runopts_var.set("Use Vulkan")
                         elif cpusupport<2 and "Use Vulkan (Old CPU)" in runopts:
                             runopts_var.set("Use Vulkan (Old CPU)")
                         elif "Use Vulkan (Older CPU)" in runopts:
                             runopts_var.set("Use Vulkan (Older CPU)")
-                            else:
+                        else:
                             break
-                            gpu_choice_var.set(str(i))
-                            print(f"Auto Selected Vulkan Backend (flag={cpusupport})\n")
-                            found_new_backend = True
-                            break
+                        gpu_choice_var.set(str(i))
+                        print(f"Auto Selected Vulkan Backend (flag={cpusupport})\n")
+                        found_new_backend = True
+                        break
             if not found_new_backend and runmode_untouched:
-                    if runopts_var.get()=="Use CPU" and cpusupport==1 and "Use CPU (Old CPU)" in runopts:
-                        runopts_var.set("Use CPU (Old CPU)")
-                    elif runopts_var.get()=="Use CPU" and cpusupport==2 and "Failsafe Mode (Older CPU)" in runopts:
-                        runopts_var.set("Failsafe Mode (Older CPU)")
-                if not found_new_backend:
-                    print(f"Auto Selected Default Backend (flag={cpusupport})\n")
-                changed_gpu_choice_var()
+                if runopts_var.get()=="Use CPU" and cpusupport==1 and "Use CPU (Old CPU)" in runopts:
+                    runopts_var.set("Use CPU (Old CPU)")
+                elif runopts_var.get()=="Use CPU" and cpusupport==2 and "Failsafe Mode (Older CPU)" in runopts:
+                    runopts_var.set("Failsafe Mode (Older CPU)")
+            if not found_new_backend:
+                print(f"Auto Selected Default Backend (flag={cpusupport})\n")
+            changed_gpu_choice_var()
         except Exception:
             pass
 
