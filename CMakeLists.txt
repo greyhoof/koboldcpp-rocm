@@ -9,7 +9,7 @@ message(STATUS "============== ============== ==============")
 
 cmake_minimum_required(VERSION 3.18) # Don't bump this version for no reason
 project("llama.cpp" C CXX)
-# HIP on Windows: xhip is required with clang++ to get __half defined
+# HIP on Windows: xhip is required for GPU translation units to get __half defined
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS 1)
@@ -23,11 +23,16 @@ set(LLAMA_NATIVE OFF)
 set(LLAMA_LTO OFF)
 set(LLAMA_GPROF OFF)
 
+# Set these to environment variables
+set(LLVM_CC "$ENV{LLVM_CC}")
+set(LLVM_CXX "$ENV{LLVM_CXX}")
+set(ROCM_CC "$ENV{ROCM_CC}")
+set(ROCM_CXX "$ENV{ROCM_CXX}")
 
-#set(LLVM_CC "C:/Program Files/LLVM/bin/clang.exe")
-#set(LLVM_CXX "C:/Program Files/LLVM/bin/clang++.exe")
-#set(ROCM_CC "C:/Program Files/AMD/ROCm/5.7/bin/clang.exe")
-#set(ROCM_CXX "C:/Program Files/AMD/ROCm/5.7/bin/clang++.exe")
+message("LLVM CC compiler: ${LLVM_CC}")
+message("LLVM CXX compiler: ${LLVM_CXX}")
+message("ROCM CC compiler: ${ROCM_CC}")
+message("ROCM CXX compiler: ${ROCM_CXX}")
 
 # instruction set specific
 option(LLAMA_AVX                    "llama: enable AVX"                                     ON)
@@ -61,8 +66,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED true)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED true)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -fms-compatibility")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -fms-compatibility")
 find_package(Threads REQUIRED)
 
 add_compile_definitions(LOG_DISABLE_LOGS)
@@ -192,7 +197,6 @@ if (LLAMA_HIPBLAS)
             OUTPUT_STRIP_TRAILING_WHITESPACE
         )
         list(APPEND CMAKE_PREFIX_PATH ${ROCM_PATH})
-        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-xhip>")
         message(STATUS "ROCM_PATH: ${ROCM_PATH}")
     else()
         list(APPEND CMAKE_PREFIX_PATH /opt/rocm)
@@ -252,7 +256,7 @@ if (LLAMA_HIPBLAS)
         endif()
 
         set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
 
         add_library(ggml-v2-rocm OBJECT ${GGML_V2_CUDA_SOURCES})
 
@@ -266,7 +270,7 @@ if (LLAMA_HIPBLAS)
             target_compile_definitions(ggml-v2-rocm PUBLIC GGML_CUDA_FORCE_DMMV)
         endif()
         set_source_files_properties(otherarch/ggml_v2-cuda.cu PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-v2-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-v2-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
 
         add_library(ggml-v3-rocm OBJECT ${GGML_V3_CUDA_SOURCES})
 
@@ -277,7 +281,7 @@ if (LLAMA_HIPBLAS)
 
         target_compile_options(ggml-v3-rocm PRIVATE -O2)
         set_source_files_properties(otherarch/ggml_v3-cuda.cu PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-v3-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-v3-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
 
         add_library(ggml-v2-legacy-rocm OBJECT ${GGML_V2_LEGACY_CUDA_SOURCES})
 
@@ -288,7 +292,14 @@ if (LLAMA_HIPBLAS)
 
         target_compile_options(ggml-v2-legacy-rocm PRIVATE -O2)
         set_source_files_properties(otherarch/ggml_v2-cuda-legacy.cu PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-v2-legacy-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-v2-legacy-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
+
+        if (MSVC)
+            foreach(target ggml-rocm ggml-v2-rocm ggml-v3-rocm ggml-v2-legacy-rocm)
+                target_include_directories(${target} BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/rocm")
+                target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-xhip>")
+            endforeach()
+        endif()
 
         if (LLAMA_STATIC)
             message(FATAL_ERROR "Static linking not supported for HIP/ROCm")
@@ -505,6 +516,17 @@ endif()
 # Build libraries
 #
 
+set(GGML_SOURCES_CUDA_HOST ${GGML_SOURCES_CUDA})
+set(GGML_V2_CUDA_SOURCES_HOST ${GGML_V2_CUDA_SOURCES})
+set(GGML_V2_LEGACY_CUDA_SOURCES_HOST ${GGML_V2_LEGACY_CUDA_SOURCES})
+set(GGML_V3_CUDA_SOURCES_HOST ${GGML_V3_CUDA_SOURCES})
+if (LLAMA_HIPBLAS AND hip_FOUND AND hipblas_FOUND)
+    set(GGML_SOURCES_CUDA_HOST)
+    set(GGML_V2_CUDA_SOURCES_HOST)
+    set(GGML_V2_LEGACY_CUDA_SOURCES_HOST)
+    set(GGML_V3_CUDA_SOURCES_HOST)
+endif()
+
 add_library(ggml
             ggml/src/ggml.c
             ggml/include/ggml.h
@@ -552,7 +574,7 @@ add_library(ggml
             ggml/src/ggml-rpc/transport.cpp
             ggml/include/ggml-rpc.h
             ggml/src/ggml-rpc/transport.h
-            ${GGML_SOURCES_CUDA})
+            ${GGML_SOURCES_CUDA_HOST})
 target_include_directories(ggml PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor)
 target_compile_features(ggml PUBLIC c_std_11) # don't bump
 target_link_libraries(ggml PUBLIC Threads::Threads ${LLAMA_EXTRA_LIBS})
@@ -570,8 +592,8 @@ set_target_properties(ggml_v1 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(ggml_v2
             otherarch/ggml_v2.c
             otherarch/ggml_v2.h
-            ${GGML_V2_CUDA_SOURCES}
-            ${GGML_V2_LEGACY_CUDA_SOURCES})
+            ${GGML_V2_CUDA_SOURCES_HOST}
+            ${GGML_V2_LEGACY_CUDA_SOURCES_HOST})
 target_include_directories(ggml_v2 PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor)
 target_compile_features(ggml_v2 PUBLIC c_std_11) # don't bump
 target_link_libraries(ggml_v2 PUBLIC Threads::Threads ${LLAMA_EXTRA_LIBS})
@@ -580,7 +602,7 @@ set_target_properties(ggml_v2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(ggml_v3
             otherarch/ggml_v3.c
             otherarch/ggml_v3.h
-            ${GGML_V3_CUDA_SOURCES})
+            ${GGML_V3_CUDA_SOURCES_HOST})
 target_include_directories(ggml_v3 PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor)
 target_compile_features(ggml_v3 PUBLIC c_std_11) # don't bump
 target_link_libraries(ggml_v3 PUBLIC Threads::Threads ${LLAMA_EXTRA_LIBS})
