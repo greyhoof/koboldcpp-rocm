@@ -15,6 +15,7 @@ except Exception:
     pass
 import copy
 import ctypes
+import csv
 import multiprocessing
 import math
 import re
@@ -72,9 +73,11 @@ default_autoswap_threshold = 256
 overridekv_max = 16
 default_autofit_padding = 1024
 lora_filenames_max = 10
+image_prompt_max = 3000 #for now, limit sd image gen prompts to 3000 bytes
 queue_concurrent_limit = 10
 swa_padding_default = 0
 default_reqtimeout = 600 # 10 min default
+KEEPALIVE_BYTES = 512
 default_maxctx = 16384
 
 
@@ -133,7 +136,7 @@ dry_seq_break_max = 128
 extra_images_max = 4 # for kontext/qwen img
 
 # global vars
-KcppVersion = "1.126.2.yr0-gh-ROCm"
+KcppVersion = "1.127.yr0-gh-ROCm"
 showdebug = True
 kcpp_instance = None #global running instance
 global_memory = {"tunnel_url": "", "restart_target":"", "input_to_exit":False, "load_complete":False, "restart_override_base_config":"", "last_active_timestamp":datetime.now(), "triggered_sleeping":False, "current_model":"initial_model", "base_config":"", "swapReqType": None, "loadedReqTypes": [], "autoswapmode": False}
@@ -256,17 +259,24 @@ default_rpc_port = 5551
 thinkformats = [{"start":"<|channel|>analysis<|message|>","end":"<|start|>assistant<|channel|>final<|message|>"},
                 {"start":" to=self<|message|>","end":"<|eom|><|start|>assistant"},
                 {"start":"<think>","end":"</think>"},
+                {"start":"<ifm|think>","end":"</ifm|think>"},
+                {"start":"<ifm|think_fast>","end":"</ifm|think>"},
+                {"start":"<ifm|think_faster>","end":"</ifm|think>"},
+                {"start":"<ifm|think_fast>","end":"</ifm|think_fast>"},
+                {"start":"<ifm|think_faster>","end":"</ifm|think_faster>"},
                 {"start":"<seed:think>","end":"</seed:think>"},
                 {"start":"<|START_THINKING|>","end":"<|END_THINKING|>"},
                 {"start":"<|channel>thought","end":"<channel|>"},
                 {"start":"[THINK]","end":"[/THINK]"},
                 {"start":"<|content_thinking|>","end":"<|end_message|>","shared_end":True}]
 tool_call_pairs = [ #third element is optional str to match in chat template before we use this pair, fourth element is whether its stream-handleable
+    ("<ifm|tool_calls>", "</ifm|tool_calls>", None, True), # K2 Horizon
     ("<tool_call>", "</tool_call>", None, True), #qwen, glm
     ("<seed:tool_call>", "</seed:tool_call>", None, True), #seed oss
     ("<|tool_call_begin|>", "<|tool_call_end|>", None, True), #kimi
     ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>", None, True), #deepseek
     ("<minimax:tool_call>", "</minimax:tool_call>", None, True), #minimax
+    ('<function name="', "</function>", '<param name="', True), # MiniCPM5
     ("<|tool_call>", "<tool_call|>", None, True), #gemma4
     ("<|end|><|start|>assistant<|channel|>commentary to=", "", None, False), #gpt-oss
     ("<|tool_call_start|>", "<|tool_call_end|>", "CONTINUE_FINAL_MESSAGE_TAG", True), #lfm2.5
@@ -276,6 +286,9 @@ tool_call_pairs = [ #third element is optional str to match in chat template bef
     ("<|content_invoke_tool_json|>", "<|end_message|>", None, True), #inkling
     ("[TOOL_CALLS]", "", None, True), #devstral, mistral
 ]
+
+# Grouped calls start streaming suppression at the wrapper, but parse each inner call.
+tool_call_inner_tags = {"<ifm|tool_calls>": ("<ifm|tool_call>", "</ifm|tool_call>")}
 
 address_header_formats = [
     {
@@ -460,7 +473,8 @@ class load_model_inputs(ctypes.Structure):
                 ("lazy_mode", ctypes.c_int),
                 ("moe_cache_mib", ctypes.c_int),
                 ("parallel_total_context", ctypes.c_int),
-                ("no_op_offload", ctypes.c_bool)]
+                ("no_op_offload", ctypes.c_bool),
+                ("model_shards", ctypes.c_char_p)]
 
 class generation_inputs(ctypes.Structure):
     _fields_ = [("seed", ctypes.c_int),
@@ -1165,10 +1179,8 @@ def init_library():
     handle.sd_get_info.restype = sd_info_outputs
     handle.sd_abort_generation.argtypes = []
     handle.sd_abort_generation.restype = None
-    handle.sd_get_ongoing_generation_info.argtypes = []
+    handle.sd_get_ongoing_generation_info.argtypes = [ctypes.c_int]
     handle.sd_get_ongoing_generation_info.restype = sd_info_outputs
-    handle.sd_request_ongoing_generation_preview.argtypes = []
-    handle.sd_request_ongoing_generation_preview.restype = None
     handle.whisper_load_model.argtypes = [whisper_load_model_inputs]
     handle.whisper_load_model.restype = ctypes.c_bool
     handle.whisper_generate.argtypes = [whisper_generation_inputs]
@@ -1300,6 +1312,17 @@ def tryparsefloat(value,fallback):
     except (TypeError, ValueError, OverflowError):
         return fallback
 
+def replace_file_with_retry(src, dst):
+    # On Windows, antivirus or sync tools can briefly lock either file.
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
+
 def write_json_atomic(path, obj): #write atomically when possible, with an in-place fallback for compatibility
     path = os.path.realpath(path) #replace the real file, not a symlink pointing at it
     tmp = path + ".tmp"
@@ -1319,21 +1342,15 @@ def write_json_atomic(path, obj): #write atomically when possible, with an in-pl
                 shutil.copymode(path, tmp)
             except OSError:
                 pass
-            for attempt in range(5):
-                try:
-                    os.replace(tmp, path)
-                    return
-                except PermissionError as e: #windows: the target can be briefly held open by antivirus or sync tools
-                    atomic_error = e
-                    if attempt < 4:
-                        time.sleep(0.1)
-                except OSError as e: #the target cannot be replaced, e.g. a bind-mounted single file
-                    atomic_error = e
-                    break
+            try:
+                replace_file_with_retry(tmp, path)
+                return
+            except OSError as e: #e.g. a bind-mounted single file
+                atomic_error = e
         finally:
             try:
                 os.remove(tmp)
-            except OSError: #already swapped in, or locked by another program on windows. the windows case is untested, we have no windows machine
+            except OSError: #already swapped in, or locked by another program
                 pass
     print(f"Could not swap in '{path}' atomically ({atomic_error}), writing it in place instead.")
     with open(path, 'w', encoding='utf-8') as f:
@@ -2314,6 +2331,24 @@ def auto_set_backend_cli():
     if not found_new_backend:
         print(f"Auto Selected Default Backend (flag={cpusupport})\n")
 
+def parse_model_shards(value):
+    # Config files can supply either a single CSV string or a list of strings.
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError("--ple/--shard must contain GGUF file paths")
+    paths = []
+    for item in value:
+        if not item:
+            raise ValueError("--ple/--shard contains an empty path")
+        for path in next(csv.reader([item])):
+            if not path or '\x00' in path:
+                raise ValueError("--ple/--shard contains an empty or invalid path")
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
 def load_model(model_filename):
     global args, calulated_gpu_overhead, savestate_limit
     # Config files bypass argparse's choices/type checks.
@@ -2327,6 +2362,7 @@ def load_model(model_filename):
     inputs.lazy_mode = {"off": 0, "auto": 1, "on": 2}[args.lazy_mode]
     inputs.moe_cache_mib = args.moe_cache_mib
     inputs.model_filename = model_filename.encode("UTF-8")
+    inputs.model_shards = json.dumps(parse_model_shards(args.ple)).encode("UTF-8")
     inputs.max_context_length = maxctx #initial value to use for ctx, can be overwritten
     inputs.threads = args.threads
     inputs.low_vram = True if args.lowvram else False
@@ -2475,6 +2511,22 @@ def normalize_sampler_order(value):
     if any(isinstance(sampler, bool) or not isinstance(sampler, int) or sampler < 0 or sampler >= sampler_order_max for sampler in value):
         return None
     return list(value)
+
+def log_adapted_generation_inputs(genparams, inputs):
+    details = {}
+    for name, field_type in generation_inputs._fields_:
+        if field_type in (ctypes.c_int, ctypes.c_bool):
+            details[name] = getattr(inputs, name)
+        elif field_type == ctypes.c_float:
+            # Keep the log readable at single-precision accuracy.
+            details[name] = float(format(getattr(inputs, name), ".7g"))
+
+    # Streaming and disconnect handlers can update genparams during generation.
+    # Keep resolved settings first in case the log is truncated.
+    for name, value in genparams.copy().items():
+        details.setdefault(name, value)
+
+    utfprint("\nAdapted Input: " + json.dumps(truncate_long_json(details, 40000)), 0)
 
 def generate(genparams, stream_flag=False):
     global maxctx, args, currentusergenkey, totalgens, pendingabortkey
@@ -2731,6 +2783,8 @@ def generate(genparams, stream_flag=False):
         pendingabortkey = ""
         return {"text":"","status":-1,"stopreason":-1, "prompt_tokens":0, "completion_tokens": 0, "total_tokens": 0}
     else:
+        if args.debugmode >= 1 and not args.quiet:
+            log_adapted_generation_inputs(genparams, inputs)
         batch_request_id = -1
         if args.parallelrequests > 1:
             try:
@@ -2978,6 +3032,8 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         lora_cache   = 1 << 4 if imglora_cached else 0 # cache the preloaded LoRAs
         lora_apply_mode = lora_dynamic | lora_cache
 
+    max_vram = str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else '')
+
     # None/"" means default value
     return {
         "model_filename": model_filename,
@@ -2998,8 +3054,9 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         "clip2_filename": clip2_filename,
         "photomaker_filename": photomaker_filename,
         "upscaler_filename": upscaler_filename,
-        "max_vram": str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else ''),
+        "max_vram": max_vram,
         "auto_fit": False,
+        "eager_load": max_vram == '',
         "img_hard_limit": args.sdclamped,
         "img_soft_limit": args.sdclampedsoft,
         "lora_apply_mode": lora_apply_mode,
@@ -3153,7 +3210,7 @@ def gendefaults_parse_meta_field(value):
         'cache-option': 'cache_options',
         'cache_option': 'cache_options',
         'extra-sample-args': 'extra_sample_args',
-        'ref-image-args': 'ref_image_args',
+        'img2img-fallback': 'img2img_fallback',
     }
     parsed = parse_json_object(value, 'gendefaults') or {}
     result = {}
@@ -3294,9 +3351,6 @@ def sdcpp_native_to_genparams(request):
     sample = sample if isinstance(sample, dict) else {}
     guidance = sample.get('guidance') or {}
     guidance = guidance if isinstance(guidance, dict) else {}
-    ref_image_args = request.get('ref_image_args') or ''
-    if request.get('increase_ref_index'):
-        ref_image_args = ','.join(x for x in (ref_image_args, 'ref_index_mode=increase') if x)
     return {
         'prompt': str(request.get('prompt') or ''),
         'negative_prompt': str(request.get('negative_prompt') or ''),
@@ -3309,7 +3363,7 @@ def sdcpp_native_to_genparams(request):
         'mask': request.get('mask_image') or '',
         'extra_images': request.get('ref_images') or [],
         'lora': request.get('lora') or [],
-        'ref_image_args': ref_image_args,
+        'img2img_fallback': request.get('img2img_fallback', True),
         'sampler_name': sample.get('sample_method', 'default'),
         'scheduler': sample.get('scheduler', 'default'),
         'steps': sample.get('sample_steps', 20),
@@ -3385,7 +3439,10 @@ def sd_build_gen_payload(genparams):
     negative_prompt = genparams.get("negative_prompt", "")
     def build_prompt(prompt, forced):
         # truncate before the forced prompt to ensure it can't be "pushed away" by long inputs
-        prompt = prompt.encode('utf-8')[:3000].decode("UTF-8", errors='ignore') #for now, limit sd image gen prompts to 3000 chars
+        prompt = prompt.encode('utf-8')[:image_prompt_max].decode("UTF-8", errors='ignore')
+        forced = forced.strip()
+        if not forced:
+            return prompt
         return ", ".join([prompt, forced])
     prompt = build_prompt(prompt, forced_posprompt)
     negative_prompt = build_prompt(negative_prompt, forced_negprompt)
@@ -3415,7 +3472,7 @@ def sd_build_gen_payload(genparams):
     scheduler = (genparams.get("scheduler") or "default").lower()
     custom_sigmas = genparams.get("custom_sigmas") or cached_sd_custom_sigmas.get(scheduler)
     extra_sample_args = str(genparams.get("extra_sample_args") or "")
-    ref_image_args = str(genparams.get("ref_image_args") or "").strip()
+    img2img_fallback = tryparseint(genparams.get("img2img_fallback", True), 1)
     clip_skip = tryparseint(genparams.get("clip_skip", None), None)
     if clip_skip is not None and clip_skip <= 0:
         clip_skip = None # 0/-1 mean "not set": omit the key
@@ -3486,7 +3543,7 @@ def sd_build_gen_payload(genparams):
         "scheduler": scheduler if scheduler != "default" else None,
         "eta": eta,
         "extra_sample_args": extra_sample_args,
-        "ref_image_args": ref_image_args,
+        "img2img_fallback": bool(img2img_fallback),
         "clip_skip": clip_skip,
         "vid_req_frames": vid_req_frames,
         "vid_fps": vid_fps,
@@ -3513,6 +3570,11 @@ def sd_generate(genparams):
 
     payload = sd_build_gen_payload(genparams)
 
+    # preview_enabled turns on previews for this generation (the preview
+    # options are copied into the run at its start, so sd.cpp does not allow
+    # changing it during a generation)
+    payload['preview_enabled'] = True
+
     inputs = sd_generation_inputs()
     inputs.params_json = json.dumps(payload).encode("UTF-8")
 
@@ -3531,8 +3593,8 @@ def sd_generate(genparams):
     info["job_timestamp"] = job_timestamp
     return {"animated": animated, "data":data_main, "data_extra":data_extra, "final_frame":final_frame, "info": info}
 
-def sd_get_ongoing_generation_info():
-    info = handle.sd_get_ongoing_generation_info()
+def sd_get_ongoing_generation_info(preview):
+    info = handle.sd_get_ongoing_generation_info(1 if preview else 0)
     if info.status == 0:
         try:
             return json.loads(info.data)
@@ -3547,8 +3609,7 @@ def sdcpp_get_job(job_id):
         current = copy.deepcopy(sdcpp_current_job) if sdcpp_current_job else None
         last = copy.deepcopy(sdcpp_last_job) if sdcpp_last_job else None
     if current and current['id'] == job_id:
-        handle.sd_request_ongoing_generation_preview()
-        info = sd_get_ongoing_generation_info()
+        info = sd_get_ongoing_generation_info(True)
         step, steps = info.get('step', 0), info.get('steps', 0)
         elapsed = int(info.get('elapsed_time', 0) * 1000)
         current['progress'] = {
@@ -3663,9 +3724,7 @@ def build_a1111_progress_response(
     }
 
 def a1111_progress_response(preview=False):
-    if preview:
-        handle.sd_request_ongoing_generation_preview()
-    status = sd_get_ongoing_generation_info()
+    status = sd_get_ongoing_generation_info(preview)
     result = build_a1111_progress_response(
         status.get('status', 0),
         status.get('step', 0),
@@ -3683,10 +3742,64 @@ def whisper_load_model(model_filename, aligner_filename=""):
     ret = handle.whisper_load_model(inputs)
     return ret
 
+def transcription_requests_srt(genparams):
+    return genparams.get("response_format") == "srt" or parse_query_bool(genparams, "include_srt")
+
 def transcription_requests_timestamps(genparams):
     value = genparams.get("return_timestamps", False)
     explicit = value is True or (isinstance(value, str) and value.strip().lower() in ("1", "true", "yes", "on"))
-    return explicit or bool(str(genparams.get("transcript", "") or "").strip())
+    fmt = genparams.get("response_format")
+    native_whisper = bool(fullwhispermodelpath) and not fullwhispermodelpath.lower().endswith(".gguf")
+    return (explicit or transcription_requests_srt(genparams) or (fmt == "verbose_json" and native_whisper)
+            or bool(str(genparams.get("transcript", "") or "").strip()))
+
+def aligned_subtitle_segments(words, text):
+    import unicodedata
+
+    # Keep the original spacing and punctuation when the aligner stripped them.
+    def letters(value):
+        return "".join(ch for ch in value if ch.isalnum()).lower()
+
+    segments = []
+    for word in words:
+        if not segments or word["end"] - segments[-1]["start"] > 5 or word["start"] - segments[-1]["end"] > 1:
+            segments.append({"start": word["start"], "text": ""})
+        segment = segments[-1]
+        token = word["word"].strip()
+        if segment["text"] and not re.search(r"[\u3040-\u30ff\u3400-\u9fff]$", segment["text"]) and not re.match(r"[,.;:!?\uff0c\u3002\uff01\uff1f\u3001]", token):
+            segment["text"] += " "
+        segment["text"] += token
+        segment["end"] = word["end"]
+
+    if segments and all(letters(seg["text"]) for seg in segments) and letters(text) == letters("".join(seg["text"] for seg in segments)):
+        pos = 0
+        for segment in segments:
+            start = pos
+            remaining = sum(ch.isalnum() for ch in segment["text"])
+            while pos < len(text) and remaining:
+                remaining -= text[pos].isalnum()
+                pos += 1
+            # Leave opening brackets and quotes for the next cue.
+            while pos < len(text) and not text[pos].isalnum():
+                if segment is not segments[-1] and (unicodedata.category(text[pos]) in ("Ps", "Pi")
+                        or (text[pos] in "\"'" and text[pos - 1].isspace())):
+                    break
+                pos += 1
+            segment["text"] = text[start:pos].strip()
+    return segments
+
+def transcription_srt(segments):
+    def timestamp(seconds):
+        minutes, ms = divmod(max(0, round(seconds * 1000)), 60000)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02}:{minutes:02}:{ms // 1000:02},{ms % 1000:03}"
+
+    cues = []
+    for segment in segments:
+        text = " ".join(segment["text"].splitlines()).strip()
+        if text and segment["end"] > segment["start"]:
+            cues.append(f"{len(cues)+1}\n{timestamp(segment['start'])} --> {timestamp(segment['end'])}\n{text}\n")
+    return "\n".join(cues)
 
 def whisper_generate_result(genparams):
     global args
@@ -3844,7 +3957,7 @@ def tts_generate(genparams):
         "min_tokens", "template_name", "instruct", "emotion",
         "x_vector_only_mode", "subtalker_do_sample", "subtalker_temperature",
         "subtalker_top_k", "subtalker_top_p", "stream_chunk_policy",
-        "stream_frames_per_event")
+        "stream_frames_per_event", "speed", "semitone_shift", "pitch_shift", "pitch_range")
     audiocpp_options = {
         key: genparams[key] for key in audiocpp_option_names
         if key in genparams and isinstance(genparams[key], (str, int, float, bool))
@@ -4542,6 +4655,7 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
             return text
         fn_name = fn_match.group(1).strip()
         # Extract all key/value pairs
+        prefix = re.escape(prefix)
         keys = re.findall(fr"<{prefix}_key>(.*?)</{prefix}_key>", text, re.DOTALL)
         values = re.findall(fr"<{prefix}_value>(.*?)</{prefix}_value>", text, re.DOTALL)
         params = {}
@@ -4699,7 +4813,7 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
     if check_ok and len(check_ok)>0:
         return text #is valid JSON or parsable
 
-    for prefix in ("arg", "param"): # GLM and Xing tagged arguments
+    for prefix in ("arg", "param", "ifm|arg"):
         if f"<{prefix}_key>" in text and f"<{prefix}_value>" in text:
             return parse_tagged_arguments(text, prefix)
 
@@ -4723,6 +4837,21 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
 
     return text #fallback
 
+def get_chat_template_kwargs(genparams, omit_effort=False):
+    kwargs = dict(cached_jinja_kwargs or {})
+    user_kwargs = genparams.get("chat_template_kwargs")
+    if isinstance(user_kwargs, dict):
+        kwargs.update(user_kwargs)
+    if omit_effort:
+        kwargs.pop("reasoning_effort", None)
+    elif genparams.get("reasoning_effort") is not None:
+        kwargs["reasoning_effort"] = genparams["reasoning_effort"]
+    if not kwargs.get("enable_thinking", True):
+        kwargs["reasoning_strength"] = "none"
+    elif kwargs.get("reasoning_effort"):
+        kwargs["reasoning_strength"] = kwargs["reasoning_effort"]
+    return kwargs
+
 def native_parse_toolcall_tags(text: str, genparams: dict) -> list:
     global cached_chat_template, cached_jinja_kwargs
     if not text or not genparams.get('using_openai_tools', False):
@@ -4731,12 +4860,9 @@ def native_parse_toolcall_tags(text: str, genparams: dict) -> list:
     if not tools:
         return []
     try:
-        kwargs = dict(cached_jinja_kwargs or {})
-        user_kwargs = genparams.get("chat_template_kwargs")
-        if isinstance(user_kwargs, dict):
-            kwargs.update(user_kwargs)
-        if "reasoning_effort" in genparams and genparams["reasoning_effort"] is not None:
-            kwargs["reasoning_effort"] = genparams["reasoning_effort"]
+        kwargs = genparams.get('_rendered_jinja_kwargs')
+        if kwargs is None:
+            kwargs = get_chat_template_kwargs(genparams)
 
         tool_choice = genparams.get("tool_choice", "auto")
         if isinstance(tool_choice, dict):
@@ -4791,6 +4917,7 @@ def repack_toolcall_tags(text: str, original_tools:list):
     for start, end, required_match_txt, streamhandled in tool_call_pairs:
         if required_match_txt and cached_chat_template and required_match_txt not in cached_chat_template:
             continue
+        start, end = tool_call_inner_tags.get(start, (start, end))
         pattern=""
         if end:
             pattern = re.escape(start) + r"(.*?)" + re.escape(end)
@@ -4810,6 +4937,26 @@ def repack_toolcall_tags(text: str, original_tools:list):
     tool_calls = coerce_tool_argtypes(tool_calls, original_tools)
     return tool_calls
 
+def append_assistant_prefill(prompt, prefill, template):
+    # Lite wraps reasoning_content in <think> by default. Prefer the opener
+    # actually emitted by Jinja, otherwise require one unambiguous template pair.
+    prefix = prompt.rstrip()
+    content = prefill.lstrip()
+    opened = [pair for pair in thinkformats if prefix.endswith(pair["start"])]
+    if opened and content.startswith(opened[0]["start"]):
+        return prefix + content[len(opened[0]["start"]):]
+    if content.startswith("<think>"):
+        candidates = opened or [pair for pair in thinkformats if pair["start"] in template and pair["end"] in template]
+        if len(candidates) == 1 and not candidates[0].get("shared_end"):
+            pair = candidates[0]
+            if opened:
+                return prefix + content[len("<think>"):].replace("</think>", pair["end"], 1)
+            prefill = prefill.replace("<think>", pair["start"], 1).replace("</think>", pair["end"], 1)
+    return prompt + prefill
+
+class RejectedReasoningEffort(Exception):
+    pass
+
 def format_jinja(messages_orig, tools, chat_template_kwargs=None):
     try:
         def strftime_now(format='%Y-%m-%d %H:%M:%S'):
@@ -4817,6 +4964,8 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
         def raise_exception(msg):
+            if "reasoning_effort" in chat_template_kwargs and "reasoning_effort" in str(msg).lower():
+                raise RejectedReasoningEffort(msg)
             print(f"Warning: Jinja template raised an exception: {msg}")
             return ""
         global cached_chat_template
@@ -4902,10 +5051,12 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
         else:
             text = jinja_compiled_template.render(messages=messages_for_render, add_generation_prompt=add_generation_prompt, bos_token="", eos_token=render_eos_token, **chat_template_kwargs)
         if single_assistant_prefill and text and assistant_prefill_marker in text:
-            text = text[:text.find(assistant_prefill_marker)] + last_assist_msg
-        elif assist_should_prefill and last_assist_msg: # handle prefill continuations
-            text = (text or "") + last_assist_msg
+            text = text[:text.find(assistant_prefill_marker)]
+        if assist_should_prefill and last_assist_msg:
+            text = append_assistant_prefill(text or "", last_assist_msg, cached_chat_template)
         return text if text else None
+    except RejectedReasoningEffort:
+        raise
     except Exception as e:
         print(f"Jinja formatting failed: {e}")
         return None
@@ -5512,7 +5663,11 @@ def apply_ollama_options(genparams):
     if not isinstance(ollamaopts, dict):
         return
     if "num_predict" in ollamaopts:
-        genparams["max_length"] = ollamaopts.get('num_predict', args.defaultgenamt)
+        # Ollama uses -1 (its default) for no limit and -2 to fill the context,
+        # so keep the default length for those, like max_tokens <= 0 on the OpenAI endpoints.
+        num_predict = tryparseint(ollamaopts.get('num_predict'), 0)
+        if num_predict > 0:
+            genparams["max_length"] = num_predict
     if "num_ctx" in ollamaopts:
         genparams["max_context_length"] = ollamaopts.get('num_ctx', maxctx)
     if "temperature" in ollamaopts:
@@ -5521,6 +5676,19 @@ def apply_ollama_options(genparams):
         genparams["top_k"] = ollamaopts.get('top_k', 100)
     if "top_p" in ollamaopts:
         genparams["top_p"] = ollamaopts.get('top_p', 0.9)
+    if "min_p" in ollamaopts:
+        min_p = tryparsefloat(ollamaopts["min_p"], -1.0)
+        if 0.0 <= min_p <= 1.0:
+            genparams["min_p"] = min_p
+    if "repeat_penalty" in ollamaopts:
+        penalty = tryparsefloat(ollamaopts["repeat_penalty"], 0.0)
+        if penalty > 0 and math.isfinite(penalty):
+            genparams["rep_pen"] = penalty
+    if "repeat_last_n" in ollamaopts:
+        # Ollama uses -1 for the whole context. generate() clamps this to the requested context size.
+        last_n = tryparseint(ollamaopts["repeat_last_n"], None)
+        if last_n is not None and last_n >= -1:
+            genparams["rep_pen_range"] = maxctx if last_n == -1 else last_n
     if "seed" in ollamaopts:
         genparams["sampler_seed"] = tryparseint(ollamaopts.get('seed', -1),-1)
     if "stop" in ollamaopts:
@@ -5608,6 +5776,42 @@ ws ::= | " " | "\n" [ \t]{0,20}
     if "use_default_badwordsids" in genparams and "ban_eos_token" not in genparams:
         genparams["ban_eos_token"] = genparams.get('use_default_badwordsids', False)
 
+    if api_format in (4, 7) or (api_format == 6 and genparams.get("format")):
+        # Both Ollama endpoints accept format as either "json" or a JSON schema object.
+        if api_format in (6, 7) and not genparams.get('response_format', None):
+            ollamaformat = genparams.get('format', None)
+            if isinstance(ollamaformat, str) and ollamaformat.lower() == "json":
+                genparams['response_format'] = {"type": "json_object"}
+            elif isinstance(ollamaformat, dict) and ollamaformat:
+                genparams['response_format'] = {"type": "json_schema", "json_schema": {"schema": ollamaformat}}
+
+        # handle structured outputs
+        respformat = genparams.get('response_format', None)
+        if respformat:
+            try:
+                rt = respformat.get('type')
+                if rt.lower() == "json_schema":
+                    schema = respformat.get('json_schema').get('schema')
+                    decoded = convert_json_to_gbnf(schema)
+                    if decoded:
+                        genparams["grammar"] = decoded
+                elif rt.lower() == "json_object":
+                    # the shared grammar is rooted at an array for tool calls; a json_object reply is one object
+                    genparams["grammar"] = jsongrammar.replace("root   ::= arr", "root   ::= object", 1)
+            except Exception:
+                # In case of any issues, just do normal gen
+                print("Structured Output not valid - discarded")
+                pass
+        elif 'json_schema' in genparams:
+            try:
+                schema = genparams.get('json_schema')
+                decoded = convert_json_to_gbnf(schema)
+                if decoded:
+                    genparams["grammar"] = decoded
+            except Exception:
+                print("Structured Output (old format) not valid - discarded")
+                pass
+
     if api_format==1:
         genparams["prompt"] = genparams.get('text', "")
         genparams["top_k"] = tryparseint(genparams.get('top_k', 100), 100)
@@ -5635,7 +5839,7 @@ ws ::= | " " | "\n" [ \t]{0,20}
             else:
                 genparams["stop_sequence"] = [genparams.get('stop')]
 
-        genparams["sampler_seed"] = tryparseint(genparams.get('seed', -1),-1)
+        genparams["sampler_seed"] = tryparseint(genparams.get('seed', genparams.get('sampler_seed', -1)), -1)
         genparams["mirostat"] = genparams.get('mirostat_mode', 0)
 
         if api_format==7: # ollama chat passes sampler settings inside "options", same as /api/generate
@@ -5675,62 +5879,24 @@ ws ::= | " " | "\n" [ \t]{0,20}
             latest_turn_was_assistant = False
             latest_turn_was_tool = False
 
-            # ollama chat requests structured outputs via "format": either "json" or a JSON schema object
-            if api_format==7 and not genparams.get('response_format', None):
-                ollamaformat = genparams.get('format', None)
-                if isinstance(ollamaformat, str) and ollamaformat.lower() == "json":
-                    genparams['response_format'] = {"type": "json_object"}
-                elif isinstance(ollamaformat, dict) and ollamaformat:
-                    genparams['response_format'] = {"type": "json_schema", "json_schema": {"schema": ollamaformat}}
-
-            # handle structured outputs
-            respformat = genparams.get('response_format', None)
-            if respformat:
-                try:
-                    rt = respformat.get('type')
-                    if rt.lower() == "json_schema":
-                        schema = respformat.get('json_schema').get('schema')
-                        decoded = convert_json_to_gbnf(schema)
-                        if decoded:
-                            genparams["grammar"] = decoded
-                    elif rt.lower() == "json_object":
-                        # the shared grammar is rooted at an array for tool calls; a json_object reply is one object
-                        genparams["grammar"] = jsongrammar.replace("root   ::= arr", "root   ::= object", 1)
-                except Exception:
-                    # In case of any issues, just do normal gen
-                    print("Structured Output not valid - discarded")
-                    pass
-            elif 'json_schema' in genparams:
-                try:
-                    schema = genparams.get('json_schema')
-                    decoded = convert_json_to_gbnf(schema)
-                    if decoded:
-                        genparams["grammar"] = decoded
-                except Exception:
-                    print("Structured Output (old format) not valid - discarded")
-                    pass
-
             message_index = 0
             attachedimgid = 0
             attachedaudid = 0
             jinja_output = None
             request_tools = genparams.get('tools', [])
             genparams['_jinja_tool_formatting_used'] = False
+            genparams.pop('_rendered_jinja_kwargs', None)
             genparams['_generic_tool_json_array_fix'] = False
             if use_jinja and cached_chat_template:
-                copied_jinja_kwargs = dict(cached_jinja_kwargs or {})
-                # Merge user-provided chat_template_kwargs into our defaults
-                user_chat_template_kwargs = genparams.get("chat_template_kwargs")
-                if user_chat_template_kwargs is not None and isinstance(user_chat_template_kwargs, dict):
-                    # User kwargs override cached/default kwargs
-                    copied_jinja_kwargs.update(user_chat_template_kwargs)
-                if "reasoning_effort" in genparams and genparams["reasoning_effort"] is not None:
-                    copied_jinja_kwargs["reasoning_effort"] = genparams["reasoning_effort"]
-                if "enable_thinking" in copied_jinja_kwargs and not copied_jinja_kwargs["enable_thinking"]:
-                    copied_jinja_kwargs["reasoning_strength"] = "none"
-                elif "reasoning_effort" in copied_jinja_kwargs and copied_jinja_kwargs["reasoning_effort"]:
-                    copied_jinja_kwargs["reasoning_strength"] = copied_jinja_kwargs["reasoning_effort"]
-                jinja_output = format_jinja(messages_array,request_tools,copied_jinja_kwargs)
+                template_kwargs = get_chat_template_kwargs(genparams)
+                try:
+                    jinja_output = format_jinja(messages_array,request_tools,template_kwargs)
+                except RejectedReasoningEffort as exc:
+                    print(f"Warning: {exc}. Retrying with the template default.")
+                    template_kwargs = get_chat_template_kwargs(genparams, omit_effort=True)
+                    jinja_output = format_jinja(messages_array,request_tools,template_kwargs)
+                # The native tool parser renders the template again with these settings.
+                genparams['_rendered_jinja_kwargs'] = template_kwargs
             if jinja_output:
                 messages_string = jinja_output
                 for pair in thinkformats:
@@ -5926,7 +6092,11 @@ ws ::= | " " | "\n" [ \t]{0,20}
         except Exception as e:
             utfprint("Ollama Context Error: " + str(e))
         ollamasysprompt = genparams.get('system', "")
-        ollamabodyprompt = f"{detokstr}{user_message_start}{genparams.get('prompt', '')}{assistant_message_gen}"
+        ollama_raw = genparams.get('raw', False) is True # raw mode: the prompt is already fully formatted, so no template is added
+        if ollama_raw:
+            ollamabodyprompt = f"{detokstr}{genparams.get('prompt', '')}"
+        else:
+            ollamabodyprompt = f"{detokstr}{user_message_start}{genparams.get('prompt', '')}{assistant_message_gen}"
         ollama_stop = genparams.get('stop', [])
         if isinstance(ollama_stop, list):
             genparams["stop_sequence"] = list(ollama_stop)
@@ -5935,8 +6105,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
         else:
             genparams["stop_sequence"] = []
         apply_ollama_options(genparams)
-        genparams["stop_sequence"].append(user_message_start.strip())
-        genparams["stop_sequence"].append(assistant_message_start.strip())
+        if not ollama_raw:
+            genparams["stop_sequence"].append(user_message_start.strip())
+            genparams["stop_sequence"].append(assistant_message_start.strip())
         genparams["trim_stop"] = True
         genparams["ollamasysprompt"] = ollamasysprompt
         genparams["ollamabodyprompt"] = ollamabodyprompt
@@ -5949,6 +6120,11 @@ ws ::= | " " | "\n" [ \t]{0,20}
             genparams['messages'].insert(0, {"role": "system", "content": raw_instructions})
         if "max_output_tokens" in genparams and "max_tokens" not in genparams:
             genparams["max_tokens"] = genparams["max_output_tokens"]
+        # the Responses API nests the effort as reasoning.effort, chat completions send it as reasoning_effort
+        responses_reasoning = genparams.get("reasoning")
+        if (isinstance(responses_reasoning, dict) and isinstance(responses_reasoning.get("effort"), str)
+                and not genparams.get("reasoning_effort") and genparams.get("thinking_budget_tokens", -1) == -1):
+            genparams["reasoning_effort"] = responses_reasoning["effort"]
         if genparams.get("tools"):
             genparams["_responses_tools"] = copy.deepcopy(genparams["tools"])
             genparams["tools"] = normalize_responses_tools_input(genparams["tools"])
@@ -5956,6 +6132,13 @@ ws ::= | " " | "\n" [ \t]{0,20}
         return genparams
     elif api_format==9: # Anthropic Messages API
         genparams["max_length"] = genparams.get("max_tokens", args.defaultgenamt)
+        # Anthropic extended thinking: a token budget when enabled, no thinking when disabled
+        anthropic_thinking = genparams.get("thinking")
+        if isinstance(anthropic_thinking, dict) and "thinking_budget_tokens" not in genparams:
+            if anthropic_thinking.get("type") == "disabled":
+                genparams["thinking_budget_tokens"] = 0
+            elif anthropic_thinking.get("type") == "enabled" and tryparseint(anthropic_thinking.get("budget_tokens"), -1) > 0:
+                genparams["thinking_budget_tokens"] = tryparseint(anthropic_thinking["budget_tokens"], -1)
         if isinstance(genparams.get("stop_sequences"), list):
             genparams["stop"] = list(genparams["stop_sequences"])
         sys_prompt = genparams.get("system", "")
@@ -6608,11 +6791,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return result
             delimiter = ("--" + boundary).encode()
             for part in body.split(delimiter):
-                part = part.strip(b"\r\n")
-                if not part or part == b"--":
+                if not part.startswith(b"\r\n"):
                     continue
-                if part.endswith(b"--"):
-                    part = part[:-2].rstrip(b"\r\n")
+                part = part[2:]
                 header_end = part.find(b"\r\n\r\n")
                 if header_end < 0:
                     continue
@@ -6807,6 +6988,13 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         if tcarg is not None and not isinstance(tcarg, str):
                             tc["function"]["arguments"] = json.dumps(tcarg)
                     recvtxt = extract_toolcall_prose_prefix_content(strip_address_headers(recvtxt))
+                    # A tool call can end reasoning without a separate closing tag.
+                    if recvtxt and not reasoningtxt and api_format in (4, 8, 9):
+                        for pair in thinkformats:
+                            if recvtxt.startswith(pair["start"]):
+                                reasoningtxt = recvtxt[len(pair["start"]):]
+                                recvtxt = None
+                                break
                     currfinishreason = "tool_calls"
                     utfprint(f"\nExecute Toolcall: {json.dumps(tool_calls)}",1)
         if recvtxt:
@@ -7019,9 +7207,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         "done": False,
                     }
                     packet = json.dumps(keepalive).encode()
-                    self.wfile.write(packet + (b' ' * max(1, 2047 - len(packet))) + b'\n')
+                    self.wfile.write(packet.ljust(KEEPALIVE_BYTES - 1) + b'\n')
                 else: # OpenAI and Anthropic use SSE; comments are client-invisible
-                    self.wfile.write(b': keepalive' + (b' ' * 2035) + b'\n\n')
+                    self.wfile.write(b': keepalive'.ljust(KEEPALIVE_BYTES - 2) + b'\n\n')
                 self.wfile.flush()
         except OSError:
             self.close_connection = True
@@ -7205,7 +7393,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                         sync_potential_toolcall_splitmatch = tool_segment_tag
                                         genparams['sync_toolcall_potential_triggered'] = True #if tool calls is triggered, rest will be sync fake streaming. we'll buffer it for later
 
-                            need_split_final_msg = True if (currfinishreason is not None and streamDone and tokenStr!="") else False
+                            need_split_final_msg = api_format != 8 and currfinishreason is not None and streamDone and tokenStr != ""
 
                             # Hack for lcppui reasoning_content for thinking models
                             delta = {'role': 'assistant'}
@@ -7673,7 +7861,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 if start_fn:
                     start_fn()
                     start_fn = None
-                self.wfile.write(b' ' * 2047 + b'\n')
+                self.wfile.write(b' ' * (KEEPALIVE_BYTES - 1) + b'\n')
                 self.wfile.flush()
         except OSError:
             if cancel_fn:
@@ -9173,6 +9361,21 @@ Change Mode<br>
                 printablegenparams_raw = truncate_long_json(genparams,trunc_len)
                 utfprint("\nInput: " + json.dumps(printablegenparams_raw,ensure_ascii=False),1)
 
+                # Ollama clients send an empty prompt (/api/generate) or no messages (/api/chat) just to load the model.
+                # The model is already loaded, so reply right away like Ollama instead of generating from nothing.
+                if (api_format == 6 and not genparams.get('prompt') and not genparams.get('images')) or (api_format == 7 and not genparams.get('messages')):
+                    loadresp = {"model": textName if (autoswapmode and textName is not None) else friendlymodelname, "created_at": str(datetime.now(timezone.utc).isoformat()), "done": True, "done_reason": "load"}
+                    if api_format == 6:
+                        loadresp["response"] = ""
+                    else:
+                        loadresp["message"] = {"role": "assistant", "content": ""}
+                    genresp = json.dumps(loadresp).encode()
+                    self.send_response(200)
+                    self.send_header('content-length', str(len(genresp)))
+                    self.end_headers(content_type='application/json')
+                    self.wfile.write(genresp)
+                    return
+
                 # transform genparams (only used for text gen) first
                 try:
                     genparams = transform_genparams(genparams, api_format, use_jinja)
@@ -9186,10 +9389,6 @@ Change Mode<br>
                     self.end_headers(content_type='application/json')
                     self.wfile.write(genresp)
                     return
-
-                if args.debugmode >= 1:
-                    printablegenparams = truncate_long_json(genparams,trunc_len)
-                    utfprint("\nAdapted Input: " + json.dumps(printablegenparams),1)
 
                 if args.foreground:
                     bring_terminal_to_foreground()
@@ -9289,6 +9488,22 @@ Change Mode<br>
                             except Exception:
                                 toolsdata_res = []
 
+                            # Replace a truncated tool attempt without replaying its buffered arguments or reasoning.
+                            if genparams.get('sync_toolcall_potential_triggered', False) and not toolsdata_res:
+                                if api_format == 4:
+                                    hit_limit = gendat['choices'][0]['finish_reason'] == "length"
+                                elif api_format == 7:
+                                    hit_limit = gendat.get("done_reason") == "length"
+                                else:
+                                    hit_limit = gendat.get("stop_reason") == "max_tokens"
+                                if hit_limit:
+                                    content_text = (
+                                        "[An attempted tool call failed: Output token limit exceeded before the tool call "
+                                        "was completed. No tool was executed. Retry with shorter arguments "
+                                        "or split the operation into smaller tool calls.]"
+                                    )
+                                    reasoning_text = ""
+
                             if api_format == 7: # Ollama fake-stream for tool calls
                                 created_at = str(datetime.now(timezone.utc).isoformat())
                                 if not content_text and genparams.get('sync_toolcall_stream_ineligible', False):
@@ -9315,8 +9530,6 @@ Change Mode<br>
                                     self.wfile.write(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
                                     block_index += 1
 
-                                # optional leading text (content that arrived before the tool tag)
-                                content_text = genparams.get('sync_toolcall_extra_content', "")
                                 if genparams.get('sync_toolcall_stream_ineligible', False):
                                     content_text = ''.join(block.get('text', '') for block in gendat['content'] if block['type'] == 'text')
 
@@ -9692,9 +9905,10 @@ Change Mode<br>
                                 return
                             genparams["audio_data"] = voice_audio
                         wants_timestamps = transcription_requests_timestamps(genparams)
-                        if wants_timestamps and not args.transcribealigner:
+                        aligning = bool(str(genparams.get("transcript") or "").strip())
+                        if wants_timestamps and not args.transcribealigner and (aligning or not fullwhispermodelpath or fullwhispermodelpath.lower().endswith(".gguf")):
                             genresp = json.dumps({"detail": {
-                                "msg": "Timestamp output requires --transcribealigner with a supported forced-aligner GGUF.",
+                                "msg": "Use native Whisper for segment timestamps. Word timestamps and supplied transcripts require --transcribealigner.",
                                 "type": "model_unavailable",
                             }}).encode()
                             self.send_response(400)
@@ -9724,9 +9938,24 @@ Change Mode<br>
                         else:
                             transcription_result = whisper_generate_result(genparams)
                         gendat = transcription_result.get("text", "")
-                        if wants_timestamps and transcription_result.get("family") != "qwen3_asr":
+                        if transcription_result.get("status") != 1:
+                            error_message = transcription_result.get("error", "Audio transcription failed.")
+                            unsupported = transcription_result.get("type") == "unsupported_model"
                             genresp = json.dumps({"detail": {
-                                "msg": "Word timestamps are currently supported only by Qwen3-ASR with --transcribealigner.",
+                                "msg": error_message,
+                                "type": "unsupported_model" if unsupported else "generation_error",
+                            }}).encode()
+                            self.send_response(400 if unsupported else 500)
+                            self.send_header('content-length', str(len(genresp)))
+                            self.end_headers(content_type='application/json')
+                            self.wfile.write(genresp)
+                            return
+                        native_segments = transcription_result.get("family") == "whisper" and not aligning
+                        # MMS keeps the original ASR family in the result metadata.
+                        has_word_timings = bool(transcription_result.get("words")) or transcription_result.get("family") == "qwen3_asr"
+                        if wants_timestamps and not native_segments and not has_word_timings:
+                            genresp = json.dumps({"detail": {
+                                "msg": "Word timestamps require a compatible ASR model and --transcribealigner.",
                                 "type": "unsupported_model",
                             }}).encode()
                             self.send_response(400)
@@ -9734,20 +9963,24 @@ Change Mode<br>
                             self.end_headers(content_type='application/json')
                             self.wfile.write(genresp)
                             return
-                        if transcription_result.get("status") != 1:
-                            error_message = transcription_result.get("error", "Audio transcription failed.")
-                            genresp = json.dumps({"detail": {
-                                "msg": error_message,
-                                "type": "generation_error",
-                            }}).encode()
-                            self.send_response(500)
-                            self.send_header('content-length', str(len(genresp)))
-                            self.end_headers(content_type='application/json')
-                            self.wfile.write(genresp)
-                            return
                         transcribe_response = {"text":gendat}
-                        if wants_timestamps:
+                        if native_segments:
+                            transcribe_response["segments"] = transcription_result["segments"]
+                        elif wants_timestamps:
                             transcribe_response["words"] = transcription_result.get("words", [])
+                        if transcription_requests_srt(genparams):
+                            segments = transcribe_response.get("segments")
+                            if segments is None:
+                                segments = aligned_subtitle_segments(transcribe_response["words"], gendat)
+                            srt = transcription_srt(segments)
+                            if genparams.get("response_format") == "srt":
+                                genresp = srt.encode()
+                                self.send_response(200)
+                                self.send_header('content-length', str(len(genresp)))
+                                self.end_headers(content_type='application/x-subrip; charset=utf-8')
+                                self.wfile.write(genresp)
+                                return
+                            transcribe_response["srt"] = srt
                         if clean_path.endswith('/api/extra/music/transcribe'):
                             transcribe_response["abc"] = gendat
                         genresp = json.dumps(transcribe_response).encode()
@@ -10439,6 +10672,7 @@ def show_gui():
 
     model_var = ctk.StringVar()
     lora_var = ctk.StringVar()
+    ple_var = ctk.StringVar()
     loramult_var = ctk.StringVar(value="1.0")
     preloadstory_var = ctk.StringVar()
     savedatafile_var = ctk.StringVar()
@@ -11435,7 +11669,7 @@ def show_gui():
     # context size
     context_slider, _, _ = makeslider(context_tab, "Context Size:",contextsize_text, context_var, 18, width=280, set=default_contextsize_index,tooltip="What is the maximum context size to support. Model specific. You cannot exceed it.\nLarger contexts require more memory, and not all models support it.")
     context_var.trace_add("write", changed_gpulayers_estimate)
-    makelabelentry(context_tab, "Default Gen Amt:", defaultgenamt_var, row=20, padx=(120), singleline=True, tooltip="How many tokens to generate by default, if not specified. Must be smaller than context size. Usually, your frontend GUI will override this.")
+    makelabelentry(context_tab, "Default Gen Amt:", defaultgenamt_var, row=20, padx=(120), singleline=True, tooltip="How many tokens to generate by default, if not specified. Automatically limited based on context size and prompt length. Frontends can override this default.")
     makelabelentry(context_tab, "Prompt Limit:", genlimit_var, row=20, padx=(300), singleline=True, tooltip="If set, restricts max output tokens to this limit regardless of API request. Set to 0 to disable.",labelpadx=(210))
     makelabelentry(context_tab, "Default Params:", gen_defaults_var, row=21, width=200, padx=(110), singleline=True, tooltip='Set default generation parameters for incoming API payloads.\nSpecified as JSON fields: {"KEY1":"VALUE1", "KEY2":"VALUE2"...}')
     makecheckbox(context_tab, "Override", gen_defaults_overwrite_var, row=21,padx=(330), tooltiptxt="Allow the gendefaults parameters to overwrite the original value in API payloads.")
@@ -11548,6 +11782,7 @@ def show_gui():
     ctk.CTkButton(model_tab, width=70, text = "HF Search", command = model_searcher ).grid(row=1,column=0, stick="nw", padx=(370), pady=2)
     makefileentry(model_tab, "Text Lora:", "Select Lora File",lora_var, 3,width=160,singlerow=True,tooltiptxt="Select an optional GGML Text LoRA adapter to use.\nLeave blank to skip.")
     makelabelentry(model_tab, "Multiplier: ", loramult_var, 3, 50,padx=(390),singleline=True,tooltip="Scale multiplier for Text LoRA Strength. Default is 1.0", labelpadx=(330))
+    makefileentry(model_tab, "PLE Files:", "Select PLE / GGUF Shard Files", ple_var, 5, width=280, singlerow=True, filetypes=[("GGUF models", "*.gguf")], multiple=True, tooltiptxt="Select extra GGUF shards for the text model, including PLE files.\nSeparate multiple paths with |. Files may be on different drives.\nLeave blank to skip.")
     makefileentry(model_tab, "Mmproj File:", "Select Audio or Vision mmproj File", mmproj_var, 7,width=280,singlerow=True,tooltiptxt="Select a mmproj file to use for multimodal models for vision and audio recognition.\nLeave blank to skip.")
     makelabelentry(model_tab, "Vision MaxRes:", visionmaxres_var, 9, width=40, padx=(100), singleline=True, tooltip=f"Clamp MMProj vision maximum allowed resolution. Allowed values are between 512 to 2048 px (default {default_visionmaxres}).")
     makelabelentry(model_tab, "V.Min/Max Tok:", vision_min_tokens_var, 9, width=36, padx=(244), singleline=True, tooltip="Override the minimum tokens for the MMProj embedding (default -1).", labelpadx=(150))
@@ -11805,11 +12040,11 @@ def show_gui():
     wavtokenizer_var.trace_add("write", gui_changed_modelfile)
     makefileentry(audio_tab, "TTS Voices Dir:", "Select directory containing voices for voice cloning", tts_dir_var, 20, width=280, singlerow=True, dialog_type=2, tooltiptxt="Select directory containing voices for voice cloning")
 
-    makefileentry(audio_tab, "MusicLLM:", "Select music LLM model (ACE-Step LM or YuE2 main GGUF)", musicllm_var, 30, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select an ACE-Step LM or YuE2 main GGUF model")
+    makefileentry(audio_tab, "MusicLLM:", "Select music LLM model (ACE-Step LM, YuE2 main GGUF or ACE Music V1 Flash GGUF)", musicllm_var, 30, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select an ACE-Step LM, YuE2 main GGUF or ACE Music V1 Flash GGUF model")
     makefileentry(audio_tab, "MusicEmbeds:", "Select music embedding model (e.g Qwen3-Embedding-0.6B)", musicembeddings_var, 32, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select music embedding model (e.g Qwen3-Embedding-0.6B)")
     makefileentry(audio_tab, "MusicDiffuser:", "Select music diffusion (DiT) model (e.g acestep-v15-turbo)", musicdiffusion_var, 34, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select music diffusion (DiT) model (e.g acestep-v15-turbo)")
     makefileentry(audio_tab, "MusicVAE:", "Select music VAE model (including YuE2 VAE GGUF)", musicvae_var, 36, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select the music VAE; YuE2 requires its VAE GGUF")
-    makecheckbox(audio_tab, "Music Low VRAM", musiclowvram_var, 38, 0,tooltiptxt="Unload music models when not in use.")
+    makecheckbox(audio_tab, "Music Low VRAM", musiclowvram_var, 38, 0,tooltiptxt="Reduce music VRAM use. ACE Music uses CPU text encoders and smaller decoder tiles. ACE-Step unloads idle models.")
 
     agent_tab = tabcontent["Agent"]
     makecheckbox(agent_tab, "Launch KoboldCpp Agent", agent_var, 1, 0, tooltiptxt="Open the local tool-using agent in a new terminal after the KoboldCpp API is ready.")
@@ -12088,6 +12323,9 @@ def show_gui():
 
         args.model_param = None if model_var.get() == "" else model_var.get()
         args.lora = None if lora_var.get() == "" else ([lora_var.get()])
+        # Each CLI/config item is CSV; quote literal commas from picked filenames.
+        args.ple = ['"' + path.replace('"', '""') + '"' if ',' in path or '"' in path else path
+                    for path in ple_var.get().split("|") if path]
         args.loramult = (float(loramult_var.get()) if loramult_var.get()!="" else 1.0)
         pls_str_or_obj = None if preloadstory_var.get() == "" else preloadstory_var.get()
         if pls_str_or_obj and isinstance(pls_str_or_obj,str):
@@ -12226,6 +12464,8 @@ def show_gui():
         importvars_in_progress = True
         mydict = convert_invalid_args(mydict)
 
+        ple_var.set("|".join(parse_model_shards(mydict.get("ple", []))))
+
         if "threads" in mydict:
             threads_var.set(mydict["threads"])
         usemlock.set(1 if "usemlock" in mydict and mydict["usemlock"] else 0)
@@ -12275,17 +12515,16 @@ def show_gui():
                         gpu_choice_var.set(str(g))
                         break
         elif "usevulkan" in mydict and mydict['usevulkan'] is not None:
-            if "noavx2" in mydict and mydict["noavx2"]:
+            if "failsafe" in mydict and mydict["failsafe"] and vulkan_failsafe_option is not None:
+                runopts_var.set(vulkan_failsafe_option)
+                gpu_choice_var.set("All")
+                for opt in range(0,4):
+                    if opt in mydict["usevulkan"]:
+                        gpu_choice_var.set(str(opt))
+                        break
+            elif "noavx2" in mydict and mydict["noavx2"]:
                 if vulkan_noavx2_option is not None:
                     runopts_var.set(vulkan_noavx2_option)
-                    gpu_choice_var.set("All")
-                    for opt in range(0,4):
-                        if opt in mydict["usevulkan"]:
-                            gpu_choice_var.set(str(opt))
-                            break
-            elif "failsafe" in mydict and mydict["failsafe"]:
-                if vulkan_failsafe_option is not None:
-                    runopts_var.set(vulkan_failsafe_option)
                     gpu_choice_var.set("All")
                     for opt in range(0,4):
                         if opt in mydict["usevulkan"]:
@@ -14181,31 +14420,21 @@ def resolve_huggingface_xet_url(input_url):
         return resolved_url
     return input_url
 
-def downloader_internal(input_url, output_filename, capture_output, min_file_size=64): # 64 bytes required by default
+def downloader_internal(input_url, output_filename, capture_output, min_file_size=64, *, auto_filename=False):
     download_dir_path = args.downloaddir
-    if "https://huggingface.co/" in input_url and "/blob/main/" in input_url:
-        input_url = input_url.replace("/blob/main/", "/resolve/main/")
+    if input_url.startswith("https://huggingface.co/") and "/blob/main/" in input_url:
+        hf_url = urllib.parse.urlsplit(input_url)
+        input_url = hf_url._replace(path=hf_url.path.replace("/blob/main/", "/resolve/main/", 1)).geturl()
     if download_dir_path:
         download_dir_path = os.path.abspath(download_dir_path)
         os.makedirs(download_dir_path, exist_ok=True)
-    if output_filename != "auto" and download_dir_path and not os.path.isabs(output_filename):
+    if download_dir_path and not os.path.isabs(output_filename):
         output_filename = os.path.join(download_dir_path, output_filename)
-    if output_filename == "auto":
-        filename = os.path.basename(input_url).split('?')[0].split('#')[0]
-        if download_dir_path:
-            output_filename = os.path.join(download_dir_path, filename)
-        else:
-            cwd = os.getcwd()
-            non_writable = False
-            if os.name == "nt":
-                parts = [p.lower() for p in os.path.normpath(cwd).split(os.sep)]
-                if "windows" in parts and ("system32" in parts or "syswow64" in parts):
-                    non_writable = True
-            if not non_writable:
-                output_filename = filename
-            else:
-                exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else getdirpath()
-                output_filename = os.path.join(exe_dir, filename)
+    elif auto_filename and os.name == "nt":
+        parts = os.path.normpath(os.getcwd()).lower().split(os.sep)
+        if "windows" in parts and ("system32" in parts or "syswow64" in parts):
+            exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else getdirpath()
+            output_filename = os.path.join(exe_dir, output_filename)
     incomplete_dl_exist = (os.path.exists(output_filename+".aria2") and os.path.getsize(output_filename+".aria2") > 16)
     if os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size and not incomplete_dl_exist:
         print(f"{output_filename} already exists, using existing file.")
@@ -14234,28 +14463,30 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
     if skip_cert_check:
         aria2_args.insert(0, "--check-certificate=false")
     for aria2_exe, aria2_name in aria2_candidates:
-        if dl_success:
-            break
         try:
             rc = subprocess.run([aria2_exe, *aria2_args],
                 capture_output=capture_output, text=True, check=True, encoding='utf-8')
-            dl_success = (rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size)
+            if rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size:
+                return output_filename
         except subprocess.CalledProcessError as e:
             print(f"{aria2_name} failed: {e}")
 
+    # curl/wget write to a temp name and are renamed only on success, otherwise an interrupted
+    # download leaves a truncated file that the next launch treats as a complete model
+    partial_filename = output_filename + ".tmp"
     try:
-        if not dl_success and shutil.which("curl") is not None:
-            rc = subprocess.run(["curl", *(["--insecure"] if skip_cert_check else []), "-fLo", output_filename, download_url],
+        if shutil.which("curl") is not None:
+            rc = subprocess.run(["curl", *(["--insecure"] if skip_cert_check else []), "-fLo", partial_filename, download_url],
                 capture_output=capture_output, text=True, check=True, encoding="utf-8")
-            dl_success = (rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size)
+            dl_success = (rc.returncode == 0 and os.path.exists(partial_filename) and os.path.getsize(partial_filename) > min_file_size)
     except subprocess.CalledProcessError as e:
         print(f"curl failed: {e}")
 
     try:
         if not dl_success and shutil.which("wget") is not None:
-            rc = subprocess.run(["wget", *(["--no-check-certificate"] if skip_cert_check else []), "-O", output_filename, download_url],
+            rc = subprocess.run(["wget", *(["--no-check-certificate"] if skip_cert_check else []), "-O", partial_filename, download_url],
                 capture_output=capture_output, text=True, check=True, encoding="utf-8")
-            dl_success = (rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size)
+            dl_success = (rc.returncode == 0 and os.path.exists(partial_filename) and os.path.getsize(partial_filename) > min_file_size)
     except subprocess.CalledProcessError as e:
         print(f"wget failed: {e}")
 
@@ -14263,33 +14494,38 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
         print("Could not find suitable download software, or all download methods failed. Please install aria2, curl, or wget.")
         return None
 
+    try:
+        replace_file_with_retry(partial_filename, output_filename)
+    except OSError as e:
+        print(f"Could not rename {partial_filename} to {output_filename}: {e}")
+        return None
     return output_filename
 
 
 def download_model_from_url(url, permitted_types=[".gguf",".safetensors", ".ggml", ".bin"], min_file_size=64,handle_multipart=False):
-    if url and url!="":
-        if url.endswith("?download=true"):
-            url = url.replace("?download=true","")
-        end_ext_ok = False
-        for t in permitted_types:
-            if url.endswith(t):
-                end_ext_ok = True
-                break
-        if ((url.startswith("http://") or url.startswith("https://")) and end_ext_ok):
-            dlfile = downloader_internal(url, "auto", False, min_file_size)
-            if handle_multipart and "-00001-of-00" in url: #handle multipart files up to 9 parts
-                match = re.search(r'-(\d{5})-of-(\d{5})\.', url)
-                if match:
-                    total_parts = int(match.group(2))
-                    if total_parts > 1 and total_parts <= 999:
-                        current_part = 1
-                        base_url = url
-                        for part_num in range(current_part + 1, total_parts + 1):
-                            part_str = f"-{part_num:05d}-of-{total_parts:05d}"
-                            new_url = re.sub(r'-(\d{5})-of-(\d{5})', part_str, base_url)
-                            downloader_internal(new_url, "auto", False, min_file_size)
-            return dlfile
-    return None
+    if not url or not url.startswith(("http://", "https://")):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+
+    # Validate the exact name passed to the downloader, independent of query and fragment.
+    directory, _, filename = parts.path.rpartition("/")
+    if not parts.hostname or not filename.endswith(tuple(permitted_types)):
+        return None
+    if re.search(r'[\\:\x00-\x1f]', filename):
+        return None
+
+    dlfile = downloader_internal(url, filename, False, min_file_size, auto_filename=True)
+    if handle_multipart:
+        match = re.search(r'-00001-of-(00[0-9]{3})(\.[^.]+)$', filename)
+        if match:
+            for part_num in range(2, int(match.group(1)) + 1):
+                part_name = filename[:match.start()] + f"-{part_num:05d}-of-{match.group(1)}{match.group(2)}"
+                part_url = parts._replace(path=directory + "/" + part_name).geturl()
+                download_model_from_url(part_url, permitted_types, min_file_size)
+    return dlfile
 
 def analyze_gguf_model(args,filename):
     try:
@@ -15058,7 +15294,7 @@ def mk_lora_info(imgloras, multipliers):
     return preloaded_table, lora_path_map, lora_name_map
 
 autoswap_model_fields = {
-    "text": ["model", "model_param", "lora", "mmproj", "draftmodel"],
+    "text": ["model", "model_param", "lora", "mmproj", "draftmodel", "ple"],
     "stt": ["transcribemodel", "transcribealigner"],
     "tts": ["ttsmodel", "ttswavtokenizer"],
     "embed": ["embeddingsmodel"],
@@ -15087,7 +15323,7 @@ def getAutoswapModelSize(args, model_type):
     paths = set()
     for field in autoswap_model_fields[model_type]:
         value = getattr(args, field, None)
-        values = value if isinstance(value, (list, tuple)) else [value]
+        values = parse_model_shards(value) if field == "ple" and value else (value if isinstance(value, (list, tuple)) else [value])
         for path in values:
             if isinstance(path, str) and path:
                 fullpath = os.path.abspath(path)
@@ -15124,7 +15360,7 @@ def disableSwappedFieldsInConfig(args, swapReqType):
     for model_type, fields in autoswap_model_fields.items():
         if model_type not in keep_types:
             for field in fields:
-                setattr(args, field, "")
+                setattr(args, field, [] if field == "ple" else "")
 
 
 def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
@@ -15474,8 +15710,8 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         global maxctx
         maxctx = args.contextsize
 
-    args.defaultgenamt = max(64, min(args.defaultgenamt, 32768))
-    args.defaultgenamt = min(args.defaultgenamt, maxctx / 2)
+    args.defaultgenamt = max(64, args.defaultgenamt)
+    args.defaultgenamt = min(args.defaultgenamt, maxctx - calculate_min_remain_hardlimit(maxctx, 0))
 
     #this uses the true port instead of the displayport, because we dont want to shut down a router
     if start_server and args.singleinstance and is_port_in_use(args.port):
@@ -16281,13 +16517,14 @@ if __name__ == '__main__':
     compatgroup.add_argument("--usecpu", help="Do not use any GPU acceleration (CPU Only)", action='store_true')
     modelgroup = parser.add_mutually_exclusive_group() #we want to be backwards compatible with the unnamed positional args
     modelgroup.add_argument("--model","-m", metavar=('[filenames]'), help="Model file to load. Accepts multiple values if they are URLs.", type=str, nargs='+', default=[])
+    parser.add_argument("--ple", "--shard", metavar="FNAME,...", action="append", default=[], help="Extra GGUF shards for the model, comma separated. May be repeated; paths can be on different drives.")
     modelgroup.add_argument("model_param", help="Model file to load (positional)", nargs="?")
     parser.add_argument("--config", metavar=('[filename]'), help="Load settings from a .kcpps file. Explicit command-line arguments override the file", type=str, nargs=1)
     parser.add_argument("--contextsize","--ctx-size", "-c", help=f"Controls the memory allocated for maximum context size, only change if you need more RAM for big contexts. (default {default_maxctx}).",metavar=('[256 to 524288]'), type=check_range(int,256,524288), default=default_maxctx)
     parser.add_argument("--gpulayers","--gpu-layers","--n-gpu-layers","-ngl", help="Set number of layers to offload to GPU (when using GPU). Set to -1 to enable autofit (default), set to 0 to disable GPU offload.",metavar=('[GPU layers]'), nargs='?', const=1, type=int, default=-1)
     parser.add_argument("--host", metavar=('[ipaddr]'), help="Host IP to listen on. If this flag is not set, all routable interfaces are accepted.", default="")
     parser.add_argument("--launch", help="Launches a web browser when load is completed.", action='store_true')
-    parser.add_argument("--tensor_split","--tensorsplit","--tensor-split","-ts", help="For CUDA and Vulkan only, ratio to split tensors across multiple GPUs, space-separated list of proportions, e.g. 7 3", metavar=('[Ratios]'), type=float, nargs='+')
+    parser.add_argument("--tensor_split","--tensorsplit","--tensor-split","-ts", help="For CUDA and Vulkan only, ratio to split tensors across multiple GPUs, space-separated list of proportions, e.g. 7 3. For a manual split, leave --autofit off and set --gpulayers to a positive number. Forced AutoFit can replace this split.", metavar=('[Ratios]'), type=float, nargs='+')
     parser.add_argument("--threads","-t", metavar=('[threads]'), help="Use a custom number of threads if specified. Otherwise, uses an amount based on CPU cores", type=int, default=get_default_threads())
     portgroup = parser.add_mutually_exclusive_group() #we want to be backwards compatible with the unnamed positional args
     portgroup.add_argument("--port", metavar=('[portnumber]'), help=f"Port to listen on. (Defaults to {defaultport})", default=defaultport, type=int, action='store')
@@ -16308,7 +16545,7 @@ if __name__ == '__main__':
     advparser.add_argument("--chatcompletionsadapter", metavar=('[filename]'), help="Select an optional ChatCompletions Adapter JSON file to force custom instruct tags.", default="AutoGuess")
     advparser.add_argument("--cli", help="Runs interactive terminal chat without an HTTP server. With --agent, runs the agent in this terminal using a loopback HTTP server.", action='store_true')
     advparser.add_argument("--debugmode", help="Shows additional debug info in the terminal. Levels: -1 (Horde-quiet, suppresses non-essential prints; auto-applied when Horde args are set), 0 (default, normal output), 1 (verbose: extra slot/cache info, larger print buffers, retains horde-debug prefix). Passing the flag without a value implies 1.", nargs='?', const=1, type=int, default=0)
-    advparser.add_argument("--defaultgenamt", help="How many tokens to generate by default, if not specified. Must be smaller than context size. Usually, your frontend GUI will override this.", type=check_range(int,64,32768), default=default_genlen)
+    advparser.add_argument("--defaultgenamt", help="How many tokens to generate by default, if not specified. Automatically limited based on context size and prompt length. Frontends can override this default.", type=check_range(int,64,262144), default=default_genlen)
     advparser.add_argument("--device", "-dev", metavar=('<dev1,dev2,..>'), help="Set llama.cpp compatible device selection override. Comma separated. Overrides normal device choices.", default="")
     advparser.add_argument("--downloaddir", metavar=('[directory]'), help="Specify a directory that models will be downloaded to or searched from, if unset uses the working directory.", default="")
     advparser.add_argument("--draftamount","--draft-max","--draft-n","--spec-draft-n-max", metavar=('[tokens]'), help="How many tokens to draft per chunk before verifying results", type=int, default=default_draft_amount)
@@ -16335,7 +16572,7 @@ if __name__ == '__main__':
     advparser.add_argument("--noopoffload", "--no-op-offload", "-noo", dest="no_op_offload", help="GGUF models only. Disable offloading host tensor operations to the GPU. Model layer and KV cache offloading are controlled separately.", action='store_true')
     advparser.add_argument("--maingpu","--main-gpu","-mg", help="Only used in a multi-gpu setup. Sets the index of the main GPU that will be used.",metavar=('[Device ID]'), type=int, default=-1)
     advparser.add_argument("--maxrequestsize", metavar=('[size in MB]'), help="Specify a max request payload size. Any requests to the server larger than this size will be dropped. Do not change if unsure.", type=int, default=32)
-    advparser.add_argument("--mcpfile", metavar=('[mcp json file]'), help="Specify path to mcp.json which contains the Cladue Desktop compatible MCP server config.", default="")
+    advparser.add_argument("--mcpfile", metavar=('[mcp json file]'), help="Specify path to mcp.json which contains the Cladue Desktop compatible MCP server config. Caution: MCP tools can be used by anyone unless a password is set.", default="")
     advparser.add_argument("--mmproj", metavar=('[filename]'), help="Select a multimodal projector file for vision models.", default="")
     advparser.add_argument("--mmprojcpu","--no-mmproj-offload", help="Force CLIP for Vision mmproj always on CPU.", action='store_true')
     advparser.add_argument("--lazy-mode", "--lazymode", dest="lazy_mode", choices=["auto", "on", "off"], default="auto", help="On-demand reading of architecture-marked tensors such as Qwen PLE embeddings: auto for tensors larger than 4 GiB, on to force lazy reading, off to keep them resident (default=auto).")
@@ -16441,11 +16678,11 @@ if __name__ == '__main__':
     ttsparsergroup.add_argument("--ttsdir", metavar=('[directory]'), help="Select directory containing voices for voice cloning.", default="")
 
     musicparsergroup = parser.add_argument_group('Music Gen Commands')
-    musicparsergroup.add_argument("--musicllm", metavar=('[filename]'), help="Select music LLM model (e.g. ACE-Step LM or yue2-3b-q8_0.gguf)", default="")
+    musicparsergroup.add_argument("--musicllm", metavar=('[filename]'), help="Select music LLM model (ACE-Step LM, YuE2 main GGUF or standalone ACE Music V1 Flash GGUF)", default="")
     musicparsergroup.add_argument("--musicembeddings", metavar=('[filename]'), help="Select music embedding model (e.g Qwen3-Embedding-0.6B)", default="")
     musicparsergroup.add_argument("--musicdiffusion", metavar=('[filename]'), help="Select music diffusion (DiT) model (e.g acestep-v15-turbo)", default="")
     musicparsergroup.add_argument("--musicvae", metavar=('[filename]'), help="Select music VAE model (e.g. yue2-vae-f16.gguf)", default="")
-    musicparsergroup.add_argument("--musiclowvram", help="Unload music models when not in use", action='store_true')
+    musicparsergroup.add_argument("--musiclowvram", help="Reduce music VRAM use. ACE Music uses CPU text encoders and smaller decoder tiles. ACE-Step unloads idle models", action='store_true')
 
     embeddingsparsergroup = parser.add_argument_group('Embeddings Model Commands')
     embeddingsparsergroup.add_argument("--embeddingsmodel", metavar=('[filename]'), help="Specify an embeddings model to be loaded for generating embedding vectors.", default="")

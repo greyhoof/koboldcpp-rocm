@@ -211,7 +211,7 @@ namespace Qwen {
             }
             auto attend = [&](ggml_tensor* aq, ggml_tensor* ak, ggml_tensor* av, ggml_tensor* mask) {
                 bool used_flash_attn = false;
-                auto out             = ggml_ext_attention_ext(ctx, aq, ak, av, heads, mask, true, ctx->flash_attn_enabled, 1.f, &used_flash_attn);
+                auto out             = ggml_ext_attention_ext(ctx, aq, ak, av, heads, mask, true, ctx->attn_type, 1.f, &used_flash_attn);
                 if (cache.flash_attn_used != nullptr) {
                     *cache.flash_attn_used &= used_flash_attn;
                 }
@@ -460,7 +460,7 @@ namespace Qwen {
                 return {};
             }
             static const std::vector<sd::Tensor<float>> empty_refs;
-            const auto& refs = inputs.ref_latents && inputs.ref_image_params.pass_to_dit ? *inputs.ref_latents : empty_refs;
+            const auto& refs = inputs.ref_latents ? *inputs.ref_latents : empty_refs;
             std::vector<std::pair<int64_t, int64_t>> shapes;
             for (const auto& ref : refs) {
                 if (ref.dim() != 4 || ref.shape()[2] != config.in_channels || ref.shape()[3] != 1) {
@@ -489,7 +489,7 @@ namespace Qwen {
                 cache.prefix_length = layout.prefix_length;
                 if (prefix_cache_type != GGML_TYPE_COUNT) {
                     cache.type = prefix_cache_type;
-                } else if (!prefix_cache_auto_f32 && flash_attn_enabled && !sage_attn_enabled &&
+                } else if (!prefix_cache_auto_f32 && attn_type == SDAttentionType::FLASH &&
                            (attn_scale <= 0.f || attn_scale == 1.f)) {
                     cache.type = GGML_TYPE_F16;
                 }

@@ -210,10 +210,17 @@ To build for other machines, use `KCPP_PORTABLE=1 ./koboldcpp.sh dist`. The pack
 | Backend | Build command | Prerequisite |
 | --- | --- | --- |
 | CPU | `make` | C/C++ toolchain |
-| Vulkan | `make LLAMA_VULKAN=1` | Vulkan SDK |
+| Vulkan | `make LLAMA_VULKAN=1` | Vulkan loader development files (e.g. `libvulkan-dev`) |
 | NVIDIA CUDA | `make LLAMA_CUBLAS=1` | CUDA Toolkit |
 | AMD ROCm | `make LLAMA_HIPBLAS=1` | ROCm development libraries |
-| CUDA and Vulkan | `make LLAMA_CUBLAS=1 LLAMA_VULKAN=1` | Both toolkits |
+| CUDA and Vulkan | `make LLAMA_CUBLAS=1 LLAMA_VULKAN=1` | CUDA Toolkit and Vulkan loader development files |
+
+Vulkan shaders are compiled at build time. Linux x86-64 builds prefer the bundled `glslc`. On other architectures, install a recent system `glslc` (Shaderc v2026.4 or newer recommended). All Vulkan variants use the same `koboldcpp_vulkan_shaders.so`. The NoAVX2 and failsafe variants disable optional shader features such as cooperative matrices and integer dot products. Use `make LLAMA_VULKAN=1 NO_VULKAN_EXTENSIONS=1` to apply those restrictions to the regular backend as well.
+
+Two optional shader sets affect the size of Windows and Linux Vulkan builds. Add these flags to `make LLAMA_VULKAN=1` as needed. Changing either flag regenerates the shaders.
+
+- `KCPP_VULKAN_BF16_OUTPUT=1` enables BF16 output for matrix multiplication, including indexed multiplication. The default build keeps BF16 weights and inputs on supported Vulkan paths and lets the scheduler choose another backend for BF16-output matmuls.
+- `KCPP_VULKAN_ADRENO=1` includes the Qualcomm 8-bit vector workaround. This defaults to 1 on ARM and Android and 0 elsewhere. Use 0 to omit it, or set 1 explicitly when building for an Adreno device on a different host.
 
 After building, launch with `python3 koboldcpp.py --model /path/to/model.gguf`.
 
@@ -289,6 +296,10 @@ Then with that *rocblas-6.2.0.dll.7z* file, extract the "rocblas" folder into /k
 Then you should be able to make the .exe file with this command:
 
     PyInstaller --noconfirm --onefile --clean --console --collect-all customtkinter --collect-all psutil --icon "./niko.ico" --add-data "./winclinfo.exe;." --add-data "./OpenCL.dll;." --add-data "./klite.embd;." --add-data "./kcpp_docs.embd;." --add-data="./kcpp_sdui.embd;." --add-data="./taesd.embd;." --add-data="./taesd_xl.embd;." --add-data "./koboldcpp_default.dll;." --add-data "./koboldcpp_openblas.dll;." --add-data "./koboldcpp_failsafe.dll;." --add-data "./koboldcpp_noavx2.dll;." --add-data "./libopenblas.dll;." --add-data "./koboldcpp_clblast.dll;." --add-data "./koboldcpp_clblast_noavx2.dll;." --add-data "./koboldcpp_vulkan_noavx2.dll;." --add-data "./clblast.dll;." --add-data "./koboldcpp_vulkan.dll;." --add-data "./vulkan-1.dll;." --add-data "./rwkv_vocab.embd;." --add-data "./rwkv_world_vocab.embd;." --add-data "./koboldcpp_hipblas.dll;." --add-data "C:/Program Files/AMD/ROCm/6.1/bin/hipblas.dll;." --add-data "C:/Program Files/AMD/ROCm/6.1/bin/rocblas.dll;." --add-data "C:/Program Files/AMD/ROCm/6.1/bin/rocblas;." --add-data "C:/Windows/System32/msvcp140.dll;." --add-data "C:/Windows/System32/vcruntime140_1.dll;." "./koboldcpp.py" -n "koboldcpp_rocm_full.exe"
+
+The Windows Vulkan build uses bundled headers, an import library and `glslc.exe`. No Vulkan SDK installation is required. Keep `koboldcpp_vulkan_shaders.dll` with the matching Vulkan backends, including the old-CPU variants.
+
+**CUDA builds** require Visual Studio, CMake, and the CUDA Toolkit. Open the project's CMake configuration in Visual Studio, build it, and copy `koboldcpp_cublas.dll` beside `koboldcpp.py`. The Makefile's `LLAMA_CUBLAS=1` option is for Linux. Portable CUDA executables must include matching `cublas`, `cublasLt`, and `cudart` libraries from the same CUDA Toolkit family used for the build.
 
 
 

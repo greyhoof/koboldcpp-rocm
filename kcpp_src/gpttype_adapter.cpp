@@ -182,6 +182,7 @@ static std::vector<float> logits;
 static std::vector<int> smartcontext;
 static float adaptive_p_weighted_sum = 0; //adaptive p sampling state vars
 static float adaptive_p_total_weight = 0;
+static float mirostat_mu = 0; //mirostat sampling state, reset to 2*tau at the start of each generation
 static std::vector<std::string> stop_sequence;
 static std::vector<int> special_stop_sequence; //for stop sequences that don't have a string representation
 static std::vector<std::string> banned_tokens;
@@ -465,11 +466,9 @@ static std::vector<int> GetEogIDs(FileFormat file_format, int32_t n_vocab)
     if(file_format == FileFormat::GGUF_GENERIC)
     {
         const llama_vocab * tmpvocab = llama_model_get_vocab(llama_get_model(llama_ctx_v4));
-        int eot = llama_vocab_eot(tmpvocab);
+        // llama.cpp excludes non-terminal EOTs such as GPT-OSS <|end|> from this set.
         std::set<int> eogs = tmpvocab->get_eogs();
-        if (eot >= 0) {
-            eogs.insert(eot);
-        }
+        // Keep explicit EOS overrides applied after vocabulary loading (e.g. RWKV).
         if (eos >= 0) {
             eogs.insert(eos);
         }
@@ -579,7 +578,7 @@ static bool has_tensor_split(const float* ratios, int num_ratios, ggml_backend_t
 }
 
 static size_t estimate_draft_autofit_tax_mb(
-    const std::string & main_model_filename,
+    const std::vector<std::string> & main_model_paths,
     const std::string & spec_model_filename,
     const llama_model_params & base_model_params,
     const llama_context_params & base_ctx_params,
@@ -622,9 +621,8 @@ static size_t estimate_draft_autofit_tax_mb(
         draft_model_params.tensor_split = draft_gpusplit;
     }
 
-    const std::vector<std::string> estimate_model_paths = {
-        has_draft_model ? spec_model_filename : main_model_filename
-    };
+    const std::vector<std::string> estimate_model_paths = has_draft_model
+        ? std::vector<std::string>{spec_model_filename} : main_model_paths;
     bool measure_model_bytes = true;
     common_speculative_type draft_spec_type_estimate = !has_draft_model && use_mtp ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP : COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
 
@@ -679,7 +677,7 @@ static size_t estimate_draft_autofit_tax_mb(
         ctx_other_model_params.no_alloc = true;
         ctx_other_model_params.load_mode = LLAMA_LOAD_MODE_NONE;
 
-        ctx_other_model = llama_model_load_from_file(main_model_filename.c_str(), ctx_other_model_params);
+        ctx_other_model = common_model_load(main_model_paths, ctx_other_model_params);
         if(ctx_other_model != nullptr)
         {
             ctx_other = llama_init_from_model(ctx_other_model, base_ctx_params);
@@ -2016,9 +2014,10 @@ void sample_tail_free(llama_token_data_array * cur_p, float z, size_t min_keep) 
     for (size_t i = 0; i < second_derivatives.size(); ++i) {
         cum_sum += second_derivatives[i];
 
-        // Check if the running sum is greater than z or if we have kept at least min_keep tokens
-        if (cum_sum > z && i >= min_keep) {
-            last_idx = i;
+        // second_derivatives[i] belongs to token i + 1, so the token at the cutoff is kept (matches the
+        // reference implementation, which centres the distribution around the cutoff)
+        if (cum_sum > z && i + 1 >= min_keep) {
+            last_idx = i + 1;
             break;
         }
     }
@@ -2389,6 +2388,7 @@ static ReasoningBudgetTokenSequences get_reasoning_budget_token_sequences()
             budget_exceeded = "\n(Reasoning budget exceeded)\nTime to respond now.\n<|END_THINKING|>";
             break;
         case llm_arch::LLM_ARCH_MISTRAL3:
+        case llm_arch::LLM_ARCH_NEMOCHONK:
             start = "[THINK]";
             end = "[/THINK]";
             budget_exceeded = "\n(Reasoning budget exceeded)\nTime to respond now.\n[/THINK]";
@@ -2560,7 +2560,6 @@ const std::vector<int> & think_start_seq, const std::vector<int> & think_end_seq
 
     if (mirostat == 1 || mirostat == 2)
     {
-        static float mirostat_mu = 2.0f * mirostat_tau;
         const int mirostat_m = 100;
         sample_rep_pen(n_ctx, rep_pen_range, rep_pen, rep_pen_slope, presence_penalty, &candidates_p);
         sample_temperature(&candidates_p, temp, smoothing_factor, smoothing_curve);
@@ -3511,6 +3510,21 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
     }
     else if(file_format==FileFormat::GGUF_GENERIC)
     {
+        common_params_model model_files;
+        model_files.path = kcpp_data->model_filename;
+        if(inputs.model_shards && inputs.model_shards[0])
+        {
+            try
+            {
+                model_files.shards = common_json::parse(inputs.model_shards).get<std::vector<std::string>>();
+            }
+            catch(const std::exception & e)
+            {
+                printf("Invalid GGUF shard paths: %s\n", e.what());
+                return ModelLoadResult::FAIL;
+            }
+        }
+        const auto model_paths = model_files.get_paths();
         llama_backend_init();
         int num_backends = ggml_backend_reg_count();
         printf("Number of Backends: %d\n",num_backends);
@@ -3814,7 +3828,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
                 try
                 {
                     size_t drafttax = estimate_draft_autofit_tax_mb(
-                        kcpp_data->model_filename,
+                        model_paths,
                         draftmodel_filename,
                         model_params,
                         llama_ctx_params,
@@ -3853,7 +3867,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
                 common_log_set_verbosity_thold(GGML_LOG_LEVEL_NONE);
             }
             fit_params_target[0] = taxmb*1024*1024;
-            bool success = (common_fit_params({kcpp_data->model_filename}, &model_params, &llama_ctx_params,
+            bool success = (common_fit_params(model_paths, &model_params, &llama_ctx_params,
             tensor_split_temp.data(), fit_tensor_overrides.data(), fit_params_target.data(), kcpp_data->n_ctx, nullptr,
             dospam?GGML_LOG_LEVEL_DEBUG:GGML_LOG_LEVEL_NONE, mmproj_reserves)==COMMON_PARAMS_FIT_STATUS_SUCCESS);
             if(!dospam)
@@ -3874,7 +3888,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
             }
         }
 
-        llama_model * llamamodel = llama_model_load_from_file(kcpp_data->model_filename.c_str(), model_params);
+        llama_model * llamamodel = common_model_load(model_paths, model_params);
         if (llamamodel == nullptr)
         {
             fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, kcpp_data->model_filename.c_str());
@@ -4100,9 +4114,10 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         }
         printf("Starting model warm up, please wait a moment...\n");
 
-        //warmup at least 33 tokens to trigger batch
+        // Use 33 tokens to trigger batched processing when the context allows it.
+        const int warmup_tokens = std::min<uint32_t>(33, llama_n_batch(llama_ctx_v4));
         std::vector<int> tmp;
-        for (int i = 1; i <= 33; ++i) {
+        for (int i = 1; i <= warmup_tokens; ++i) {
             tmp.push_back(i);
         }
         llama_memory_clear(llama_get_memory(llama_ctx_v4),true);
@@ -7787,6 +7802,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
     kcpp_data->adaptive_decay = inputs.adaptive_decay;
     kcpp_data->reasoning_budget = inputs.reasoning_budget;
 
+    mirostat_mu = 2.0f * kcpp_data->mirostat_tau;
     adaptive_p_weighted_sum = 0;
     adaptive_p_total_weight = 0;
     if(kcpp_data->adaptive_target > 0.0f && kcpp_data->adaptive_decay<1.0f)

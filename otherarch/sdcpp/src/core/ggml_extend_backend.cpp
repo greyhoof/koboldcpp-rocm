@@ -1,9 +1,12 @@
 #include "core/ggml_extend_backend.h"
+
+#include "core/alloc_status.h"
 #include "core/ggml_extensions.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -357,6 +360,45 @@ bool sd_backend_is(ggml_backend_t backend, const std::string& name) {
     return lower_copy(dev_name).find(lower_copy(name)) != std::string::npos;
 }
 
+bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device) {
+    if (device == nullptr)
+        return false;
+    const auto reg = ggml_backend_dev_backend_reg(device);
+    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0)
+        return false;
+    const char* description = ggml_backend_dev_description(device);
+    if (description == nullptr)
+        return false;
+    const auto name = lower_copy(description);
+    return name.find("amd") != std::string::npos ||
+           name.find("radeon") != std::string::npos ||
+           name.find("radv") != std::string::npos;
+}
+
+ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t device) {
+    if (device == nullptr)
+        return nullptr;
+    auto type = ggml_backend_dev_host_buffer_type(device);
+    if (type != nullptr) {
+        const auto owner = ggml_backend_buft_get_device(type);
+        // ggml's Vulkan host buffers are owned by the first device. Its host import
+        // path is disabled when either the first device or the importing device is AMD.
+        if (owner != device && (sd_backend_is_amd_vulkan(owner) || sd_backend_is_amd_vulkan(device)))
+            return nullptr;
+    }
+    return type;
+}
+
+bool sd_backend_is_cuda_family(ggml_backend_t backend) {
+    const auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    const auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return false;
+    }
+    const char* name = ggml_backend_reg_name(reg);
+    return std::strcmp(name, "CUDA") == 0 || std::strcmp(name, "ROCm") == 0 || std::strcmp(name, "MUSA") == 0;
+}
+
 static std::string get_default_backend_name() {
     ggml_backend_load_all_once();
     // should pick the same backend preference as ggml_backend_init_best
@@ -443,6 +485,36 @@ static ggml_backend_t init_named_backend(const std::string& name) {
     return ggml_backend_init_by_name(resolved.c_str(), nullptr);
 }
 
+bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes) {
+    if (device == nullptr || free_bytes == nullptr || total_bytes == nullptr) {
+        return false;
+    }
+#ifdef SD_USE_CUDA
+    // ggml's device discovery and memory query can leave another GPU selected
+    // on the calling thread.
+    CUcontext previous = nullptr;
+    if (cuCtxGetCurrent(&previous) != CUDA_SUCCESS) {
+        previous = nullptr;
+    }
+#endif
+    if (ggml_backend_dev_count() == 0) {
+        ggml_backend_load_all();
+    }
+    ggml_backend_dev_t dev = resolve_device_by_name(device);
+    if (dev != nullptr) {
+        *free_bytes  = 0;
+        *total_bytes = 0;
+        ggml_backend_dev_memory(dev, free_bytes, total_bytes);
+    }
+#ifdef SD_USE_CUDA
+    CUcontext current = nullptr;
+    if (cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != previous) {
+        cuCtxSetCurrent(previous);
+    }
+#endif
+    return dev != nullptr;
+}
+
 bool sd_backend_is_cpu(ggml_backend_t backend) {
     if (backend == nullptr) {
         return false;
@@ -461,6 +533,13 @@ bool sd_backend_is_cpu(ggml_backend_t backend) {
         it = is_cpu_by_device.emplace(dev, ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU).first;
     }
     return it->second;
+}
+
+sd::AllocStatus sd::backend_alloc_failure(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return AllocStatus::Failed;
+    }
+    return sd_backend_is_cpu(backend) ? AllocStatus::AllocFailed : AllocStatus::DeviceAllocFailed;
 }
 
 static int cuda_compiled_arch(ggml_backend_t backend) {
@@ -638,48 +717,37 @@ void sd_backend_clear_buffer_cache(ggml_backend_t backend) {
     }
 }
 
-ggml_status sd_backend_graph_compute_with_eval_callback(ggml_backend_t backend,
-                                                        ggml_cgraph* gf,
-                                                        sd_graph_eval_callback_t callback_eval,
-                                                        void* callback_eval_user_data) {
-    if (callback_eval == nullptr) {
-        return ggml_backend_graph_compute(backend, gf);
+bool sd_backend_get_buffer_cache_memory(ggml_backend_dev_t device, size_t& free_bytes, size_t& total_bytes, size_t& cached_bytes) {
+    auto reg                   = ggml_backend_dev_backend_reg(device);
+    using GetBufferCacheMemory = void (*)(ggml_backend_dev_t, size_t*, size_t*, size_t*);
+    auto fn                    = reinterpret_cast<GetBufferCacheMemory>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_buffer_cache_memory"));
+    if (fn == nullptr) {
+        ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+        cached_bytes = 0;
+        return false;
     }
+    fn(device, &free_bytes, &total_bytes, &cached_bytes);
+    return true;
+}
 
-    ggml_status status = GGML_STATUS_SUCCESS;
-    const int n_nodes  = ggml_graph_n_nodes(gf);
-    bool stopped       = false;
-
-    for (int j0 = 0; j0 < n_nodes; ++j0) {
-        ggml_tensor* t = ggml_graph_node(gf, j0);
-        bool need      = callback_eval(t, true, callback_eval_user_data);
-        int j1         = j0;
-
-        while (!need && j1 < n_nodes - 1) {
-            t    = ggml_graph_node(gf, ++j1);
-            need = callback_eval(t, true, callback_eval_user_data);
-        }
-
-        status = ggml_backend_graph_compute_async_range(backend, gf, j0, j1 + 1);
-        if (status != GGML_STATUS_SUCCESS) {
-            break;
-        }
-
-        ggml_backend_synchronize(backend);
-
-        if (need && !callback_eval(t, false, callback_eval_user_data)) {
-            stopped = true;
-            break;
-        }
-
-        j0 = j1;
+void sd_backend_set_buffer_cache_limit(ggml_backend_dev_t device, size_t bytes) {
+    auto reg                  = ggml_backend_dev_backend_reg(device);
+    using SetBufferCacheLimit = void (*)(ggml_backend_dev_t, size_t);
+    auto fn                   = reinterpret_cast<SetBufferCacheLimit>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_buffer_cache_limit"));
+    if (fn != nullptr) {
+        fn(device, bytes);
     }
+}
 
-    ggml_backend_synchronize(backend);
-    if (stopped && status == GGML_STATUS_SUCCESS) {
-        status = GGML_STATUS_ABORTED;
+ggml_backend_buffer_t sd_backend_try_alloc_buffer_from_cache(ggml_backend_buffer_type_t buft, size_t bytes) {
+    auto device = ggml_backend_buft_get_device(buft);
+    if (device == nullptr) {
+        return nullptr;
     }
-    return status;
+    auto reg                      = ggml_backend_dev_backend_reg(device);
+    using TryAllocBufferFromCache = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t);
+    auto fn                       = reinterpret_cast<TryAllocBufferFromCache>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_try_alloc_buffer_from_cache"));
+    return fn != nullptr ? fn(buft, bytes) : nullptr;
 }
 
 const char* sd_get_system_info() {
@@ -883,6 +951,96 @@ bool sd_parse_conv_direct_assignment(const std::string& spec, SDBackendAssignmen
     return parse_operation_assignment(spec, assignment, error, true);
 }
 
+bool sd_parse_attn_type_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error) {
+    if (assignment == nullptr) {
+        return false;
+    }
+    auto normalize = [&](std::string type, std::string* out) {
+        type = lower_copy(trim_copy(type));
+        if (type == "i8") {
+            type = "int8";
+        }
+        if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "off") {
+            if (error != nullptr) {
+                *error = "invalid attention type '" + type + "': expected auto, flash, sage, int8 (i8), or off";
+            }
+            return false;
+        }
+        *out = type;
+        return true;
+    };
+    SDBackendAssignment result;
+    result.set_default("auto");
+    for (const std::string& part : split_copy(spec, ',')) {
+        SDBackendAssignment entry;
+        if (!sd_parse_backend_assignment(part, &entry, error)) {
+            return false;
+        }
+        std::string type;
+        if (!entry.default_name.empty()) {
+            if (!normalize(entry.default_name, &type)) {
+                return false;
+            }
+            result.set_default(type);
+        }
+        for (const auto& setting : entry.module_names) {
+            switch (setting.first) {
+                case SDBackendModule::DIFFUSION:
+                case SDBackendModule::VAE:
+                case SDBackendModule::CONTROL_NET:
+                case SDBackendModule::TE:
+                case SDBackendModule::CLIP_VISION:
+                case SDBackendModule::AUDIO_ENCODER:
+                    break;
+                default:
+                    if (error != nullptr) {
+                        *error = std::string("attention type is not configurable for module '") + sd_backend_module_name(setting.first) + "'";
+                    }
+                    return false;
+            }
+            if (!normalize(setting.second, &type)) {
+                return false;
+            }
+            if (setting.first != SDBackendModule::DIFFUSION && (type == "sage" || type == "int8")) {
+                if (error != nullptr) {
+                    *error = "attention type '" + type + "' is only implemented for the diffusion model, not '" + sd_backend_module_name(setting.first) + "'";
+                }
+                return false;
+            }
+            result.set_module(setting.first, type);
+        }
+    }
+    *assignment = std::move(result);
+    return true;
+}
+
+std::string sd_attn_type_for_module(const SDBackendAssignment& assignment, SDBackendModule module) {
+    const std::string type = assignment.get(module);
+    if (module != SDBackendModule::DIFFUSION && (type == "sage" || type == "int8")) {
+        return "auto";
+    }
+    return type.empty() ? "auto" : type;
+}
+
+bool sd_parse_linear_type_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error) {
+    if (!sd_parse_backend_assignment(spec, assignment, error)) {
+        return false;
+    }
+    const auto valid_mode = [](const std::string& mode) {
+        return mode == "auto" || mode == "i8" || mode == "raw";
+    };
+    if (assignment->empty() ||
+        (!assignment->default_name.empty() && !valid_mode(assignment->default_name)) ||
+        !std::all_of(assignment->module_names.begin(), assignment->module_names.end(),
+                     [&](const auto& entry) { return valid_mode(entry.second); })) {
+        if (error) {
+            *error = "linear_type expects auto, i8, raw, or module assignments such as dit=i8";
+        }
+        return false;
+    }
+    return true;
+}
+
 bool SDBackendAssignment::empty() const {
     return default_name.empty() && module_names.empty();
 }
@@ -938,6 +1096,15 @@ static std::string primary_device_name(const std::string& value) {
 
 ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
     return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
+}
+
+ggml_backend_t SDBackendManager::existing_backend(ggml_backend_dev_t device) const {
+    const auto& backends = shared_backends_ ? *shared_backends_ : backends_;
+    for (const auto& entry : backends) {
+        if (ggml_backend_get_device(entry.second.get()) == device)
+            return entry.second.get();
+    }
+    return nullptr;
 }
 
 std::vector<ggml_backend_t> SDBackendManager::runtime_backends(SDBackendModule module) {
@@ -1154,13 +1321,14 @@ bool SDBackendManager::validate(std::string* error) const {
 }
 
 ggml_backend_t SDBackendManager::init_cached_backend(const std::string& name) {
+    auto& backends         = shared_backends_ ? *shared_backends_ : backends_;
     std::string resolved   = sd_backend_resolve_name(name);
     std::string key        = lower_copy(resolved);
     ggml_backend_t backend = nullptr;
 
     if (!key.empty()) {
-        auto it = backends_.find(key);
-        if (it != backends_.end()) {
+        auto it = backends.find(key);
+        if (it != backends.end()) {
             return it->second.get();
         }
     } else if (!is_default_backend_token(name)) {
@@ -1179,15 +1347,15 @@ ggml_backend_t SDBackendManager::init_cached_backend(const std::string& name) {
         actual_key = !key.empty() ? key : lower_copy(trim_copy(name));
     }
 
-    auto it = backends_.find(actual_key);
-    if (it != backends_.end()) {
+    auto it = backends.find(actual_key);
+    if (it != backends.end()) {
         ggml_backend_free(backend);
         return it->second.get();
     }
 
     SDBackendHandle handle(backend);
     sd_ggml_register_extensions(backend);
-    backends_.emplace(actual_key, std::move(handle));
+    backends.emplace(actual_key, std::move(handle));
     return backend;
 }
 

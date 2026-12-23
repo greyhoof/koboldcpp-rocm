@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/execution_engine.h"
+#include "core/ggml_extend.h"
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
 #include "device_residency_manager.h"
@@ -22,6 +23,11 @@
 #define MAX_GRAPH_SIZE 327680
 
 struct GGMLRunnerContext;
+
+struct AttentionProcessor {
+    virtual ~AttentionProcessor()                                                                                                              = default;
+    virtual ggml_tensor* apply(GGMLRunnerContext& ctx, const std::string& layer, ggml_tensor* query, ggml_tensor* output, int64_t heads) const = 0;
+};
 
 struct WeightAdapter {
     struct ForwardParams {
@@ -72,9 +78,10 @@ struct GGMLRunnerContext {
     ggml_backend_t backend                                           = nullptr;
     ggml_context* ggml_ctx                                           = nullptr;
     ggml_cgraph* graph                                               = nullptr;
-    bool flash_attn_enabled                                          = false;
-    bool sage_attn_enabled                                           = false;
+    SDAttentionType attn_type                                        = SDAttentionType::DEFAULT;
+    bool requantize_to_i8                                            = false;
     float linear_scale                                               = 0.f;
+    float conv_scale                                                 = 0.f;
     float attn_scale                                                 = 0.f;
     bool conv2d_direct_enabled                                       = false;
     bool conv3d_direct_enabled                                       = false;
@@ -82,12 +89,15 @@ struct GGMLRunnerContext {
     bool circular_y_enabled                                          = false;
     ggml_tensor* ip_context                                          = nullptr;
     float ip_scale                                                   = 1.0f;
+    const AttentionProcessor* attn2_processor                        = nullptr;
     std::shared_ptr<WeightAdapter> weight_adapter                    = nullptr;
     std::vector<std::pair<ggml_tensor*, std::string>>* debug_tensors = nullptr;
     std::function<ggml_tensor*(const std::string&)> get_cache_tensor;
     std::function<void(const std::string&, ggml_tensor*)> cache_tensor;
     std::function<void(ggml_tensor*, const void*)> set_backend_tensor_data;
     std::map<std::pair<ggml_tensor*, int>, ggml_tensor*> int8_convrot_cache;
+    // Attention mask -> its F16 copy and block classes for the quantized attention kernels.
+    std::map<std::pair<ggml_tensor*, int>, std::pair<ggml_tensor*, ggml_tensor*>> sage_mask_cache;
 
     void capture_tensor(const std::string& name, ggml_tensor* tensor) {
         if (debug_tensors == nullptr || tensor == nullptr) {
@@ -133,6 +143,15 @@ private:
     std::shared_ptr<sd::ExecutionEngine> execution_engine_;
     sd::ExecutionSession& execution_session_;
     ggml_status last_compute_status_ = GGML_STATUS_SUCCESS;
+    std::string device_memory_error_;
+    sd::AllocStatus last_compute_failure_ = sd::AllocStatus::Failed;
+
+    struct TokenTileHint {
+        std::vector<int64_t> shape_key;
+        size_t budget = 0;
+        int64_t rows  = 0;
+    };
+    std::optional<TokenTileHint> token_tile_hint_;
 
 protected:
     typedef std::function<ggml_cgraph*()> get_graph_cb_t;
@@ -159,14 +178,17 @@ protected:
     std::vector<std::pair<ggml_tensor*, std::string>> debug_tensors;
     const std::string final_result_name = "ggml_runner_final_result_tensor";
 
-    bool flash_attn_enabled    = false;
-    bool sage_attn_enabled     = false;
-    float linear_scale         = 0.f;
-    float attn_scale           = 0.f;
-    bool conv2d_direct_enabled = false;
-    bool conv3d_direct_enabled = false;
-    bool circular_x_enabled    = false;
-    bool circular_y_enabled    = false;
+    SDAttentionType attn_type = SDAttentionType::DEFAULT;
+    // The caller retries capacity failures with less work, so they are not logged as errors.
+    bool capacity_failure_recoverable = false;
+    bool requantize_to_i8             = false;
+    float linear_scale                = 0.f;
+    float conv_scale                  = 0.f;
+    float attn_scale                  = 0.f;
+    bool conv2d_direct_enabled        = false;
+    bool conv3d_direct_enabled        = false;
+    bool circular_x_enabled           = false;
+    bool circular_y_enabled           = false;
 
     std::unordered_set<const ggml_tensor*> params_tensor_set_;
 
@@ -220,6 +242,20 @@ protected:
 
     bool prepare_compute_graph(get_graph_cb_t get_graph,
                                ggml_cgraph** gf_out);
+
+    bool can_segment_graph() const {
+        return execution_session_.can_segment_graph();
+    }
+
+    // A zero tile size builds the ordinary graph. Builders must be replayable from the
+    // original inputs after a failed allocation, including after earlier cuts ran.
+    std::optional<sd::Tensor<float>> compute_with_token_tiles(
+        const std::function<ggml_cgraph*(int64_t)>& build_graph,
+        const std::function<bool(int64_t)>& supports_tile,
+        const std::vector<int64_t>& shape_key,
+        int64_t largest_tile,
+        int64_t smallest_tile,
+        int n_threads);
 
     size_t reusable_compute_buffer_bytes() const {
         return execution_session_.compute_bytes();
@@ -293,22 +329,34 @@ public:
                                              const std::function<bool()>& read_outputs = {});
 
     ggml_status last_compute_status() const { return last_compute_status_; }
+    bool device_capacity_failure() const { return last_compute_failure_ == sd::AllocStatus::DeviceAllocFailed; }
+    const std::string& device_memory_error() const { return device_memory_error_; }
+    void clear_device_memory_error() { device_memory_error_.clear(); }
 
-    void set_flash_attention_enabled(bool enabled) {
-        flash_attn_enabled = enabled;
+    void set_capacity_failure_recoverable(bool recoverable) {
+        capacity_failure_recoverable = recoverable;
     }
 
-    void set_sage_attention_enabled(bool enabled) {
-        if (sage_attn_enabled != enabled) {
+    SDAttentionType attention_type() const {
+        return attn_type;
+    }
+
+    void set_attention_type(SDAttentionType type) {
+        if (attn_type != type) {
             free_cache_ctx_and_buffer();
             execution_session_.clear_plan_cache();
-            sage_attn_enabled = enabled;
+            attn_type = type;
         }
     }
 
-    void set_scale_overrides(float linear_scale, float attn_scale) {
+    void set_linear_i8_enabled(bool enabled) {
+        requantize_to_i8 = enabled;
+    }
+
+    void set_scale_overrides(float linear_scale, float attn_scale, float conv_scale = 0.f) {
         this->linear_scale = linear_scale;
         this->attn_scale   = attn_scale;
+        this->conv_scale   = conv_scale;
     }
 
     void set_conv2d_direct_enabled(bool enabled) {

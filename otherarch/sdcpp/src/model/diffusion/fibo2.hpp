@@ -140,7 +140,7 @@ namespace Fibo2 {
                 h = ggml_cont(c, ggml_permute(c, h, 0, 2, 1, 3));
                 return ggml_reshape_3d(c, h, head_dim, h->ne[1], heads * h->ne[3]);
             };
-            auto y = ggml_ext_attention_ext(ctx, prepare(q), prepare(k), v, heads, nullptr, true, ctx->flash_attn_enabled);
+            auto y = ggml_ext_attention_ext(ctx, prepare(q), prepare(k), v, heads, nullptr, true, ctx->attn_type);
             return std::dynamic_pointer_cast<Linear>(blocks["to_out.0"])->forward(ctx, y);
         }
     };
@@ -364,7 +364,7 @@ namespace Fibo2 {
                 GGML_ASSERT(x->ne[3] == 1 && x->ne[2] == config.channels);
                 int count = config.gist_count(static_cast<int>(p.context->shape()[1]));
                 std::vector<ggml_tensor*> refs;
-                if (p.ref_latents && p.ref_image_params.pass_to_dit) {
+                if (p.ref_latents) {
                     for (const auto& ref : *p.ref_latents) {
                         refs.push_back(make_input(ref));
                     }

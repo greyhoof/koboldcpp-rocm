@@ -11,6 +11,7 @@
 #include <vector>
 #include <chrono>
 #include <locale>
+#include <climits>
 
 #include <nlohmann/json.hpp>
 #include <inttypes.h>
@@ -34,10 +35,15 @@
 #include "src/kcpp_sd_extensions.h"
 #include "src/conditioning/prompt_input.h"
 #include "sdcpp_gguf_tokenizer.h"
+#include "src/core/ggml_extend_backend.h"
 #include "src/core/util.h"
 #include "src/core/option_types.h"
 #include "src/model.h"
 #include "src/model_definition.h"
+#include "src/api/generation.h"
+#include "src/api/generation_program.h"
+#include "src/api/generation_template.h"
+#include "src/model/vae/geometry.hpp"
 #include "src/model_loader.h"
 #include "src/model_io/gguf_io.h"
 #include "src/model_io/safetensors_io.h"
@@ -51,7 +57,7 @@ namespace {
         // activate kcpp logging backend, and prevent sd.cpp setting ggml logging
         // callback (will keep using the default)
         // the debug flag will be reset on the first image generation call
-        set_sd_log_level(1);
+        set_sd_log_level(1, false); // Avoid starting a worker under the Windows loader lock.
         return true;
     }();
 }
@@ -377,6 +383,10 @@ static bool sdjson_get_images(KcppImages& out, const char* key, const nlohmann::
     return true;
 }
 
+typedef enum {
+    DGL_DISABLED,
+    DGL_SHIFTED_TIMESTEP
+} dgl_mode_t;
 
 // local intermediate representation of the model loading parameters.
 struct SDLoadParams {
@@ -396,44 +406,66 @@ struct SDLoadParams {
     std::string embeddings_connectors_path;
     std::string photo_maker_path;
     std::string tokenizer;
+    std::string model_args;
+    std::string rng_type;
 
     // device / runtime
     std::string backend;
     std::string params_backend;
     std::string split_mode;
     std::string conv_direct_mode;
-    std::string flash_attn_mode;
+    std::string attn_type;
     std::string max_vram;
     std::string tensor_type_rules;
     int n_threads = -1;
     sd_type_t wtype = SD_TYPE_COUNT;
     bool enable_mmap = false;
     bool auto_fit = false;
+    bool eager_load = false;
     lora_apply_mode_t lora_apply_mode = LORA_APPLY_AT_RUNTIME;
 };
 
-struct model_info: public sd_model_info {
-    /* from base class:
-        int version;
-        int vae_scale_factor;
-        int spatial_multiple;
-    */
+struct model_info {
 
+    SDVersion version    = VERSION_COUNT;
+    int vae_scale_factor = 0;
+    int spatial_multiple = 0;
+
+    // model family flags; only models checked explicitly are kept
     bool is_flux1;
-    bool is_flux2;
+    bool is_ideogram;
     bool is_kontext;
-    bool is_qwenimg;
-    bool is_sd1;
-    bool is_sd2;
-    bool is_sdxs;
-    bool is_sdxl;
-    bool is_wan;
-    bool is_zimage;
     bool is_ltx;
     bool is_minimaxh3;
-    bool is_boogu;
-    bool supports_ref_image;
-    bool is_video_model;
+    bool is_moss;
+    bool is_qwenimg;
+    bool is_sd3;
+    bool is_sdxl;
+    bool is_sdxs;
+    bool is_wan;
+    bool is_zimage;
+
+    // conditioner / tokenizer / capabilities flags
+    bool is_dit;                  // DiT model
+    bool has_clip_skip;           // the text conditioner honors clip_skip (CLIP-based)
+    bool supports_ref_image;      // can receive a ref images array
+    bool is_video_model;          // generates video
+    bool conditioner_is_llm;      // the text conditioner is an LLM rather than CLIP/T5
+    bool has_llm_vision;          // the LLM conditioner has a vision tower (Qwen-VL family): accepts an mmproj
+    bool has_clip_vision;         // the conditioner has a vision component loaded through clip_vision_path
+    bool needs_tokenizer;         // no built-in tokenizer asset: extract it from the conditioner's GGUF metadata
+    bool uses_baked_qwen;         // ships a built-in Qwen2 tokenizer asset
+    bool uses_baked_mistral;      // ships a built-in Mistral2 tokenizer asset
+    bool legacy_clip2_llm_vision; // the clip_2 slot historically held the LLM vision encoder
+
+    // VAE type flags
+    bool uses_sd1_vae;
+    bool uses_sdxl_vae;
+    bool uses_flux_vae;
+    bool uses_flux2_vae;
+    bool uses_wan_vae;
+
+    void set_model_bits(SDVersion loadedsdver);
 };
 
 struct KcppLoadParams {
@@ -454,9 +486,28 @@ struct KcppLoadParams {
     std::string upscaler_filename;
     int img_hard_limit = 0;
     int img_soft_limit = 0;
-    bool has_llm_vision = false;
     bool photomaker_enabled = false;
 };
+
+// sentinel values for fields not present in the request; fields without a
+// sentinel are tracked by the present set
+static constexpr float SD_UNSET_F32   = -INFINITY;
+static constexpr int SD_UNSET_I32     = INT_MIN;
+static constexpr int64_t SD_UNSET_I64 = INT64_MIN;
+
+// uniform "is this field set" check, one overload per sentinel-tracked type
+static bool sd_field_is_set(float v)    { return v != SD_UNSET_F32; }
+static bool sd_field_is_set(int v)      { return v != SD_UNSET_I32; }
+static bool sd_field_is_set(int64_t v)  { return v != SD_UNSET_I64; }
+static bool sd_field_is_set(const std::string& v)  { return !v.empty(); }
+
+static void sd_field_reset(float& v)    { v = SD_UNSET_F32; }
+static void sd_field_reset(int& v)      { v = SD_UNSET_I32; }
+static void sd_field_reset(int64_t& v)  { v = SD_UNSET_I64; }
+
+// the field value if set, otherwise the given fallback
+template<typename T>
+static T sd_field_value_or(T value, T fallback) { return sd_field_is_set(value) ? value : fallback; }
 
 // local intermediate representation of a generation request: decoded from
 // sd_generation_inputs at the top of sdtype_generate, processed in place, then
@@ -466,52 +517,62 @@ struct SDGenParams {
     std::string prompt;
     std::string negative_prompt;
 
+    // absent fields keep their sentinel value (SD_UNSET_* for numerics,
+    // empty for strings), or a definite default when they are never
+    // settled to sdcpp
+
     // sampling
-    float cfg_scale          = 7.0f;
-    float distilled_guidance = -1.0f;
-    int sample_steps         = 20;
-    int shifted_timestep     = 0;
-    float flow_shift         = -1.0f;
-    float eta                = -1.0f;
-    int64_t seed             = 42;
-    int clip_skip            = -1;  // <= 0 represents unspecified
-    sample_method_t sample_method = sample_method_t::SAMPLE_METHOD_COUNT;
-    scheduler_t scheduler         = scheduler_t::SCHEDULER_COUNT;
+    float cfg_scale          = SD_UNSET_F32;
+    int sample_steps         = SD_UNSET_I32;
+    int shifted_timestep     = SD_UNSET_I32;
+    float eta                = SD_UNSET_F32;
+    int64_t seed             = SD_UNSET_I64;
+    std::string sample_method;
+    std::string scheduler;
     std::vector<float> custom_sigmas;
     std::string extra_sample_args;
-    std::string ref_image_args;
 
-    // size / img2img
-    int width  = 512;
-    int height = 512;
-    float strength = 0.75f;
+    // model family-specific sampling parameters
+    float distilled_guidance = SD_UNSET_F32; // hard to infer which models actually use this
+    float flow_shift         = SD_UNSET_F32;
+    int clip_skip            = SD_UNSET_I32;
+
+    int width  = SD_UNSET_I32;
+    int height = SD_UNSET_I32;
+    float strength = SD_UNSET_F32;
 
     // inference cache
     std::string cache_mode;
     std::string cache_options;
 
     // circular sampling
-    bool circular_x = false;
-    bool circular_y = false;
+    int circular_x = SD_UNSET_I32;
+    int circular_y = SD_UNSET_I32;
 
     // LoRAs merged from the model-load list and the request (dynamic mode);
     // loras[i].path points into lora_map, which must outlive loras
     LoraMap lora_map;
     std::vector<sd_lora_t> loras;
 
-    bool upscale = false;
-    bool remove_limits = false;
+    // turns on previews for this generation (the preview options are copied
+    // into the run at its start, so this can only change per request)
+    int preview_enabled = 1;
 
-    // state tracking
-    bool force_image_edit = false;
-    int req_width  = 512;
-    int req_height = 512;
+    int upscale = 0;
+    int remove_limits = 0;
+
+    // controls the single ref image -> img2img routing for non-edit models
+    // (default true); doesn't make much sense as a generation parameter, but
+    // it's usually set through gendefaults
+    int img2img_fallback = SD_UNSET_I32;
 
     // request kind and routing, settled by kcpp_resolve_generation_parameters
     // before the upstream sd_*_gen_params structs are built
+    bool force_image_edit = false;
     bool is_vidgen      = false; // generated through the video path
     bool is_img2img     = false; // an input image is present
     bool is_passthrough = false; // one step at strength 0: return the input as-is
+    dgl_mode_t dgl_mode  = DGL_DISABLED; // gen run through DGL; the mode selects the script
 
     // VAE tiling decision (image area vs. the load-time threshold)
     bool dotile       = false;
@@ -521,16 +582,16 @@ struct SDGenParams {
     // place during processing; a null image means "not provided"
     KcppImage img_init_image;
     KcppImage img_mask;
-    bool img_flip_mask = false;
+    int img_flip_mask = 0;
     KcppImages img_extra_images;
 
     // video fields
     KcppImage vid_start_frame;
     KcppImage vid_end_frame;
     std::vector<std::string> vid_ref_audios;
-    int vid_req_frames  = 0;
-    int vid_output_type = 0;
-    int vid_fps         = 0;
+    int vid_req_frames  = SD_UNSET_I32;
+    int vid_output_type = SD_UNSET_I32;
+    int vid_fps         = SD_UNSET_I32;
 
     // media lists derived during processing
     KcppImages reference_imgs;
@@ -542,7 +603,9 @@ struct SDParams {
     SDLoadParams load_params;
     KcppLoadParams kcpp_load_params;
 
-    // owned sd_* resources of the loaded model, released here
+    // owned sd_* resources of the loaded model, released here. The DGL path
+    // reuses the context's embedded execution (sd_ctx_get_dgl_ctx), so a
+    // single context holds the weights for both paths.
     sd_ctx_t* sd_ctx = nullptr;
     sd_upscaler_t* upscaler_ctx = nullptr;
 
@@ -576,6 +639,12 @@ const int max_extra_images = 4;
 
 static bool sd_is_quiet = false;
 
+template <typename... Args>
+static void debugprintf(const char* fmt, Args... args) {
+    if (!sd_is_quiet && sddebugmode >= 1)
+        printf(fmt, args...);
+}
+
 struct gendata_st {
     int status = 0;
     int step = 0;
@@ -587,8 +656,12 @@ struct {
     std::mutex mux;
     std::chrono::steady_clock::time_point start_time;
     int steps = 0;
-    bool preview_requested = false;
+    // per-generation preview flag (see SDGenParams)
     bool preview_enabled = false;
+    // latest denoised preview frames, retained from the progress event: the
+    // tensors own their pixels (the library copies them), so they stay valid
+    // until released, independently of the generation's own buffers
+    std::vector<std::shared_ptr<sd_tensor_t>> preview_frames;
     bool aborted = false;
     gendata_st gendata;
 } geninfo;
@@ -727,21 +800,62 @@ std::string load_umt5_tokenizer_json()
     }
     return load_embd_file(cache, "embd_res/umt5_tokenizer_json.embd");
 }
-static void step_callback(int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data);
+static void generation_progress_callback(const sd_generation_progress_t* progress, void* data);
+static void handle_preview_frames(const sd_tensor_t* const* frames, int frame_count);
 
-// 0 disable, 1 initial, 2 denoised
-// the first noisy call is used to detect the inference phase
-static void set_preview_images(int enable) {
-    bool denoised = (enable == 2);
-    bool noisy = (enable == 1);
-    // The sampler captures the mode at the start of the pass. The flags can
-    // still enable denoised previews when a request arrives during sampling.
-    sd_set_preview_callback(step_callback, "proj", 1, denoised, noisy, nullptr);
+// Registers the unified progress callback with the preview options, while the
+// context is idle. The options are copied into each run at its start, so the
+// preview configuration can only change between generations (the library no
+// longer supports re-registering a running context).
+static void set_progress_callback(sd_ctx_t* ctx, bool enable_preview)
+{
+    if (ctx == nullptr) {
+        return;
+    }
+    sd_progress_options_t options;
+    // Normal mode: use the library's console progress. Debug mode disables it
+    // because the host's debug logging interleaves with the progress bars.
+    options.console_progress  = !sd_is_quiet && sddebugmode == 0;
+    options.preview.mode      = enable_preview ? "proj" : "none";
+    options.preview.interval  = 1;
+    options.preview.denoised  = enable_preview;
+    options.preview.noisy     = false;
+    sd_ctx_set_progress_callback(ctx, generation_progress_callback, nullptr, &options);
+}
+
+// Releases the retained preview frames and base64 cache (the caller holds geninfo.mux)
+static void release_preview_frames()
+{
+    geninfo.preview_frames.clear();
+    geninfo.gendata.preview = "";
 }
 
 static inline double get_time_delta(const std::chrono::steady_clock::time_point& start) {
     auto now = std::chrono::steady_clock::now();
     return std::chrono::duration<double>(now - start).count();
+}
+
+// Normal mode leaves the progress bar to the library. Debug mode disables the
+// bar, but still reports the generation status as ordinary log lines, one
+// event per line (the status text is queued, never printed from this thread).
+static void render_progress_status(const char* phase, int64_t step, int64_t steps, float time)
+{
+    if (sd_is_quiet || sddebugmode <= 0 || step <= 0) return;
+    const char* unit = "s/it";
+    float speed = time;
+    if (speed < 1.0f && speed > 0.f) {
+        speed = 1.0f / speed;
+        unit  = "it/s";
+    }
+    kcpp_sd::sd_raw_log(sd_format("%s: %lld/%lld steps, %.2f %s",
+                                  phase, (long long) step, (long long) steps, speed, unit));
+}
+
+static void render_tiling_status(const char* phase, int64_t completed, int64_t total)
+{
+    if (sd_is_quiet || sddebugmode <= 0 || completed <= 0) return;
+    kcpp_sd::sd_raw_log(sd_format("%s: %lld/%lld tiles",
+                                  phase, (long long) completed, (long long) total));
 }
 
 static void generation_progress_callback(const sd_generation_progress_t* progress, void* data)
@@ -763,21 +877,21 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
             if (total > 0) {
                 geninfo.steps = (int) total;
             }
-            if (completed != geninfo.gendata.step) {
-                geninfo.gendata.preview = "";
-            }
             geninfo.gendata.step = (int) completed;
             if (geninfo.gendata.status != 2) {
                 geninfo.gendata.status = 2;
-                if (!geninfo.preview_requested) {
-                    /* previews are only generated on demand */
-                    set_preview_images(0);
-                }
             }
-            if (geninfo.preview_requested && !geninfo.preview_enabled) {
-                geninfo.preview_enabled = true;
-                set_preview_images(2);
+            geninfo.gendata.step_time = get_time_delta(geninfo.start_time);
+            const auto* sampling = static_cast<const sd_sampling_progress_t*>(progress->stage_data);
+            render_progress_status("Generating image", completed, total, sampling ? sampling->step_seconds : 0.f);
+            // the preview frames ride on the sampling event (the unified
+            // progress API has no separate preview callback)
+            if (geninfo.preview_enabled && sampling != nullptr) {
+                handle_preview_frames(sampling->denoised.frames, sampling->denoised.frame_count);
             }
+        } else if (stage == "tiling") {
+            const char* phase = geninfo.gendata.status == 3 ? "Decoding (tiling)" : "Encoding (tiling)";
+            render_tiling_status(phase, completed, total);
         } else if (stage == "vae_decode") {
             geninfo.gendata.status = 3;
         }
@@ -786,74 +900,125 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
     }
 }
 
-static void progress_callback(int step, int steps, float time, void* data)
+// fills the model flags from the model version. The per-family is_* flags are
+// kept only when they drive behavior outside this function
+void model_info::set_model_bits(SDVersion loadedsdver)
 {
-    step = step < 0 ? -step : step;
-    (void) data;
-    const char* phase = "Encoding";
-    {
-        std::lock_guard<std::mutex> lock(geninfo.mux);
-        if (geninfo.aborted) {
-            return;
-        }
-        /* phases and step counts are driven by generation_progress_callback */
-        if (geninfo.gendata.status == 2) {
-            phase = "Generating image";
-        } else if (geninfo.gendata.status == 3) {
-            phase = "Decoding";
-        }
-        /* let the terminal report tiling progress */
-    }
+    version = loadedsdver;
+    const auto* model_def = find_model_definition(version);
 
-    if(sd_is_quiet || step == 0) return;
-    const char* unit = "s/it";
-    float speed = time;
-    if (speed < 1.0f && speed > 0.f) {
-        speed = 1.0f / speed;
-        unit  = "it/s";
-    }
-    if(step==1)
-    {
-        printf("\n");
-    }
-    printf("\r%s: %d/%d steps, %.2f %s\033[K%s", phase, step, steps, speed, unit, (step == steps || sddebugmode==1) ? "\n" : "");
-    fflush(stdout);
+    is_flux1 = (version == SDVersion::VERSION_FLUX);
+    is_kontext = is_flux1;
+    is_qwenimg = sd_version_is_qwen_image(version);
+    is_sd3 = sd_version_is_sd3(version);
+    is_sdxs = (version == SDVersion::VERSION_SDXS_512_DS || version == SDVersion::VERSION_SDXS_09);
+    is_sdxl = sd_version_is_sdxl(version);
+    is_wan = sd_version_is_wan(version);
+    is_zimage = (version == SDVersion::VERSION_Z_IMAGE);
+    is_ltx = sd_version_is_ltxav(version);
+    is_minimaxh3 = sd_version_is_minimax_h3(version);
+    is_ideogram = sd_version_is_ideogram4(version);
+    is_moss = (version == SDVersion::VERSION_MOSS_IMAGE);
+    is_video_model = model_def && model_def->traits.supports_video_generation;
+
+    // VAE type
+    uses_sd1_vae = sd_version_is_sd1(version) || sd_version_is_sd2(version);
+    uses_flux_vae  = sd_version_uses_flux_vae(version);
+    uses_flux2_vae = sd_version_uses_flux2_vae(version);
+    uses_wan_vae   = sd_version_uses_wan_vae(version);
+
+    // the text conditioner is an LLM (Qwen / Gemma / Mistral / ...) rather than CLIP/T5
+    conditioner_is_llm = (is_qwenimg
+        || sd_version_is_z_image(version) || sd_version_is_z_image_l2p(version)
+        || sd_version_is_flux2(version) || sd_version_is_flux3(version)
+        || is_moss || version == SDVersion::VERSION_OVIS_IMAGE
+        || sd_version_is_anima(version) || sd_version_is_ernie_image(version)
+        || sd_version_is_longcat(version) || sd_version_is_lens(version)
+        || sd_version_is_llada_image(version) || is_ltx
+        || is_ideogram || sd_version_is_boogu_image(version)
+        || sd_version_is_krea2(version) || sd_version_is_sefi_image(version)
+        || sd_version_is_mage_flow(version) || is_minimaxh3
+        || sd_version_is_pid(version) || version == SDVersion::VERSION_MING_IMAGE
+        || version == SDVersion::VERSION_IRIS || version == SDVersion::VERSION_FIBO2
+        || sd_version_is_lingbot_video(version) || sd_version_is_hunyuan_video(version));
+
+    // LLM text encoders with a vision tower (Qwen-VL family); these models
+    // can take a mmproj file (see the llm.visual handling in src/name_conversion.cpp)
+    has_llm_vision = (
+        // Qwen 2.5-VL
+        is_qwenimg ||  // Qwen Image 1.0/2.0 (2.1 uses Qwen 3-VL)
+        sd_version_is_longcat(version) ||
+        // Qwen 3-VL
+        version == SDVersion::VERSION_FIBO2 || sd_version_is_flux3(version)
+            || sd_version_is_lingbot_video(version) || is_ideogram
+            || sd_version_is_boogu_image(version)
+        || sd_version_is_sefi_image(version) || sd_version_is_krea2(version)
+            || is_minimaxh3 || sd_version_is_mage_flow(version)
+            || version == SDVersion::VERSION_IRIS
+        // Qwen 3.5
+        || is_moss);
+
+    has_clip_vision = is_wan || is_ltx;
+
+    is_dit = sd_version_is_dit(version);
+
+    // clip_skip is honored only by CLIP text encoders (clip_l/clip_g)
+    // (they override Conditioner::resolve_clip_skip)
+    has_clip_skip = sd_version_is_unet(version) || sd_version_is_sd3(version)
+        || version == SDVersion::VERSION_SVD
+        || (sd_version_is_flux(version)
+            && version != SDVersion::VERSION_CHROMA
+            && version != SDVersion::VERSION_CHROMA_RADIANCE
+            && version != SDVersion::VERSION_OVIS_IMAGE);
+
+    needs_tokenizer = (sd_version_is_lens(version) || sd_version_is_pid(version)
+        || version == SDVersion::VERSION_MING_IMAGE || is_moss
+        || sd_version_is_llada_image(version));
+
+    legacy_clip2_llm_vision = is_qwenimg || sd_version_is_longcat(version)
+        || sd_version_is_boogu_image(version) || version == SDVersion::VERSION_FIBO2;
+
+    uses_baked_mistral = sd_version_is_flux2(version) || sd_version_is_ernie_image(version);
+    uses_baked_qwen = conditioner_is_llm && !needs_tokenizer && !uses_baked_mistral && !is_ltx;
+
+    supports_ref_image = (
+        version != SDVersion::VERSION_CHROMA_RADIANCE
+        && !sd_version_is_inpaint(version) && !sd_version_is_control(version)
+        && (sd_version_is_unet_edit(version) || sd_version_is_pid(version)
+            || is_flux1 || sd_version_is_flux2(version) || sd_version_is_flux3(version)
+            || is_qwenimg || sd_version_is_mage_flow(version) || sd_version_is_longcat(version)
+            //|| is_zimage
+            || sd_version_is_boogu_image(version) || is_moss
+            || sd_version_is_anima(version) || version == SDVersion::VERSION_FIBO2
+            || sd_version_is_llada_image(version) || sd_version_is_krea2(version)
+            // sd_version_is_minimax_h3 is broader (includes the video version),
+            // so use the image helper
+            || sd_version_is_minimax_h3_image(version)));
 }
 
-static model_info get_model_info(sd_ctx_t* ctx)
+static std::optional<model_info> get_model_info(sd_ctx_t* ctx)
 {
-    auto base = sd_get_model_info(ctx);
     model_info res = {};
-    *static_cast<sd_model_info*>(&res) = base;
+    try {
+        auto& engine           = *ctx->engine;
+        const auto& definition = engine.model.definition(engine);
+        const auto& settings   = engine.model.config.context;
+        // a TAE replaces the VAE (and with it the format override), as in component_bindings
+        const bool mandatory_tae = definition.version == VERSION_SDXS_512_DS || definition.version == VERSION_SDXS_09;
+        const bool tae           = settings.taesd_path && *settings.taesd_path && (!settings.tae_preview_only || mandatory_tae);
+        const auto vae_version   = definition.traits.vae_format_override && !tae
+                                       ? sd::vae::version_for_format(settings.vae_format, definition.version)
+                                       : definition.version;
+        res.vae_scale_factor = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
+        res.version          = definition.version;
+        res.spatial_multiple = res.vae_scale_factor * definition.geometry.diffusion_down_factor;
+    } catch (const std::exception& e) {
+        printf("KCPP SD: model info probe failed: %s\n", e.what());
+        return std::nullopt;
+    }
 
     SDVersion loadedsdver = (SDVersion)res.version;
-    res.is_wan = (loadedsdver == SDVersion::VERSION_WAN2 || loadedsdver == SDVersion::VERSION_WAN2_2_I2V || loadedsdver == SDVersion::VERSION_WAN2_2_TI2V);
-    res.is_qwenimg = sd_version_is_qwen_image(loadedsdver);
-    res.is_kontext = (loadedsdver == SDVersion::VERSION_FLUX);
-    res.is_flux2 = (loadedsdver == SDVersion::VERSION_FLUX2 || loadedsdver == SDVersion::VERSION_FLUX2_KLEIN);
-    res.is_flux1 = (loadedsdver == SDVersion::VERSION_FLUX);
-    res.is_zimage = (loadedsdver == SDVersion::VERSION_Z_IMAGE);
-    res.is_sdxs = (loadedsdver == SDVersion::VERSION_SDXS_512_DS || loadedsdver == SDVersion::VERSION_SDXS_09);
-    res.is_sd1 = (loadedsdver == SDVersion::VERSION_SD1);
-    res.is_sd2 = (loadedsdver == SDVersion::VERSION_SD2);
-    res.is_sdxl = sd_version_is_sdxl(loadedsdver);
-    res.is_ltx = sd_version_is_ltxav(loadedsdver);
-    res.is_minimaxh3 = sd_version_is_minimax_h3(loadedsdver);
-    res.is_boogu = sd_version_is_boogu_image(loadedsdver);
-
-    const auto* model_def = find_model_definition(loadedsdver);
-
-    if (!model_def
-        || loadedsdver == VERSION_CHROMA_RADIANCE
-        || model_def->traits.is_inpaint
-        || model_def->traits.is_control)
-        res.supports_ref_image = false;
-    else if (model_def->traits.is_unet_edit || loadedsdver == VERSION_PID)
-        res.supports_ref_image = true;
-    else
-        res.supports_ref_image = (std::string(model_def->ref_image_preset) != "default");
-
-    res.is_video_model = model_def && model_def->traits.supports_video_generation;
+    res.set_model_bits(loadedsdver);
 
     return res;
 }
@@ -1469,50 +1634,10 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         return {};
     };
 
-    bool iswan = sd_version_is_wan(tempver);
-    bool is_wan21 = sd_version_is_wan(tempver) && tempver != VERSION_WAN2_2_TI2V;
-    bool is_qwenimg = sd_version_is_qwen_image(tempver);
-    bool is_zimg = sd_version_is_z_image(tempver);
-    bool is_zimg_l2p = sd_version_is_z_image_l2p(tempver);
-    bool is_iris = (tempver == VERSION_IRIS);
-    bool is_flux2 = sd_version_is_flux2(tempver);
-    bool is_flux3 = sd_version_is_flux3(tempver);
-    bool is_mosi = (tempver == VERSION_MOSS_IMAGE);
-    bool is_ovis =  (tempver==VERSION_OVIS_IMAGE);
-    bool is_anima = sd_version_is_anima(tempver);
-    bool is_ernie = sd_version_is_ernie_image(tempver);
-    bool is_longcat = sd_version_is_longcat(tempver);
-    bool is_lens = sd_version_is_lens(tempver);
-    bool is_ming = (tempver == VERSION_MING_IMAGE);
-    bool is_pid = sd_version_is_pid(tempver);
-    bool is_llada = sd_version_is_llada_image(tempver);
-    bool is_ltx = sd_version_is_ltxav(tempver);
-    bool is_ideogram = sd_version_is_ideogram4(tempver);
-    bool is_boogu = sd_version_is_boogu_image(tempver);
-    bool is_krea2 = sd_version_is_krea2(tempver);
-    bool is_sefi = sd_version_is_sefi_image(tempver);
-    bool is_mageflow = sd_version_is_mage_flow(tempver);
-    bool is_minimaxh3 = sd_version_is_minimax_h3(tempver);
-    bool is_fibo2 = (tempver == VERSION_FIBO2);
-    bool is_lingbot = sd_version_is_lingbot_video(tempver);
-    bool conditioner_is_llm = (is_qwenimg || is_zimg || is_flux2 || is_flux3 || is_mosi || is_ovis || is_anima || is_ernie || is_longcat || is_lens || is_llada || is_ltx || is_ideogram || is_boogu || is_krea2 || is_sefi || is_mageflow || is_minimaxh3 || is_pid || is_ming || is_zimg_l2p || is_iris || is_fibo2);
-    const bool legacy_clip2_llm_vision = is_qwenimg || is_longcat || is_boogu || is_fibo2;
-    // LLM text encoders with a vision tower (Qwen-VL family); these models
-    // can take a mmproj file (see the llm.visual handling in src/name_conversion.cpp)
-    bool has_llm_vision = (
-        // Qwen 2.5-VL
-        is_qwenimg ||  // Qwen Image 1.0/2.0 (2.1 uses Qwen 3-VL)
-        is_longcat ||
-        // Qwen 3-VL
-        is_fibo2 || is_flux3 || is_lingbot || is_ideogram || is_boogu ||
-        is_sefi || is_krea2 || is_minimaxh3 || is_mageflow || is_iris ||
-        // Qwen 3.5
-        is_mosi
-    );
-    klp.has_llm_vision = has_llm_vision;
-    std::string* vision_path = has_llm_vision ? &lp.llm_vision_path
-                            : (iswan || is_ltx) ? &lp.clip_vision_path : nullptr;
-    bool has_tokenizer = (is_lens || is_pid || is_ming || is_mosi || is_llada);
+    model_info bits = {};
+    bits.set_model_bits(tempver);
+    std::string* vision_path = bits.has_llm_vision ? &lp.llm_vision_path
+                            : bits.has_clip_vision ? &lp.clip_vision_path : nullptr;
 
     std::string kcpp_main_tokenizer;
 
@@ -1535,7 +1660,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             {
                 if (slot->empty()) continue;
                 const kcpp_path_class c = kcpp_classify_path(*slot);
-                if (kcpp_is_confirmed_vision_encoder(c, has_llm_vision))
+                if (kcpp_is_confirmed_vision_encoder(c, bits.has_llm_vision))
                 {
                     vision_source = slot;
                     break;
@@ -1563,7 +1688,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             {
                 // a second tokenizer is an error: the first one wins
                 if (!kcpp_main_tokenizer.empty() || !kcpp_tokenizer_resources.explicit_umt5_json.empty()) continue;
-                if (iswan)
+                if (bits.is_wan)
                 {
                     try
                     {
@@ -1606,7 +1731,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     }
 
     //kcpp qol fallback: if a llm was loaded as t5 by mistake
-    if(conditioner_is_llm && !lp.t5xxl_path.empty())
+    if(bits.conditioner_is_llm && !lp.t5xxl_path.empty())
     {
         if(lp.clip_l_path.empty())
         {
@@ -1615,7 +1740,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         else if(lp.clip_g_path.empty())
         {
             //very tricky case. see if we can tell if clipl is an mmproj, if so move to right place
-            if(kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), has_llm_vision) || is_ltx)
+            if(kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), bits.has_llm_vision) || bits.is_ltx)
             {
                 // g = l, l = t, t = ""
                 std::swap(lp.clip_g_path, lp.clip_l_path);
@@ -1627,13 +1752,13 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     //settle clip-l replacements
     if (!lp.clip_l_path.empty())
     {
-        if(conditioner_is_llm && lp.llm_path.empty())
+        if(bits.conditioner_is_llm && lp.llm_path.empty())
         {
-            if (kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), has_llm_vision))
+            if (kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), bits.has_llm_vision))
             {
                 // an mmproj in a text-encoder field: route it to the vision
                 // field when the model has one and it is free
-                if (has_llm_vision && lp.llm_vision_path.empty())
+                if (bits.has_llm_vision && lp.llm_vision_path.empty())
                 {
                     std::swap(lp.clip_l_path, lp.llm_vision_path);
                 }
@@ -1647,7 +1772,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
                 std::swap(lp.llm_path, lp.clip_l_path);
             }
         }
-        else if(iswan)
+        else if(bits.is_wan)
         {
             if(lp.t5xxl_path.empty())
             {
@@ -1664,27 +1789,27 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     if (!lp.clip_g_path.empty())
     {
         const kcpp_path_class c = kcpp_classify_path(lp.clip_g_path);
-        if (kcpp_is_vision_encoder(c, has_llm_vision))
+        if (kcpp_is_vision_encoder(c, bits.has_llm_vision))
         {
             if (vision_path != nullptr && vision_path->empty())
             {
                 std::swap(*vision_path, lp.clip_g_path);
             }
-        } else if (iswan && lp.clip_vision_path.empty()) {
+        } else if (bits.is_wan && lp.clip_vision_path.empty()) {
             // Older Wan CLIP vision checkpoints do not carry mmproj metadata.
             std::swap(lp.clip_vision_path, lp.clip_g_path);
-        } else if (conditioner_is_llm && lp.llm_path.empty()) {
+        } else if (bits.conditioner_is_llm && lp.llm_path.empty()) {
             // The slot can hold a text encoder whose format the probe cannot classify.
             std::swap(lp.llm_path, lp.clip_g_path);
-        } else if (legacy_clip2_llm_vision && lp.llm_vision_path.empty() &&
+        } else if (bits.legacy_clip2_llm_vision && lp.llm_vision_path.empty() &&
                    !c.is_text_encoder && !c.st.is_vision_only()) {
             std::swap(lp.llm_vision_path, lp.clip_g_path);
         } else {
-            if(is_ltx)
+            if(bits.is_ltx)
             {
                 std::swap(lp.embeddings_connectors_path, lp.clip_g_path);
             }
-            else if(is_ideogram)
+            else if(bits.is_ideogram)
             {
                 std::swap(lp.uncond_diffusion_model_path, lp.clip_g_path);
             }
@@ -1712,7 +1837,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     auto is_safetensors_source = [](const std::string& path) {
         return !path.empty() && kcpp_classify_path(path).is_safetensors;
     };
-    if (iswan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
+    if (bits.is_wan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
         const std::string tokenizer_source = !lp.t5xxl_path.empty() ? lp.t5xxl_path : lp.model_path;
         const std::string tokenizer_path =
             is_safetensors_source(tokenizer_source)
@@ -1729,7 +1854,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             }
         }
     }
-    if (is_ltx && kcpp_main_tokenizer.empty()) {
+    if (bits.is_ltx && kcpp_main_tokenizer.empty()) {
         const std::string tokenizer_source = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
         if (is_safetensors_source(tokenizer_source)) {
             kcpp_main_tokenizer = sibling_tokenizer_json(tokenizer_source);
@@ -1743,23 +1868,23 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     if(klp.taesd)
     {
         const char* tae_name = nullptr;
-        if(sd_version_is_sd1(tempver) || sd_version_is_sd2(tempver))
+        if(bits.uses_sd1_vae)
         {
             tae_name = "taesd.embd";
         }
-        else if(sd_version_is_sdxl(tempver))
+        else if(bits.is_sdxl)
         {
             tae_name = "taesd_xl.embd";
         }
-        else if(sd_version_uses_flux_vae(tempver))
+        else if(bits.uses_flux_vae)
         {
             tae_name = "taesd_f.embd";
         }
-        else if(sd_version_is_sd3(tempver))
+        else if(bits.is_sd3)
         {
             tae_name = "taesd_3.embd";
         }
-        else if(sd_version_uses_flux2_vae(tempver))
+        else if(bits.uses_flux2_vae)
         {
             tae_name = "taesd_f2.embd";
         }
@@ -1767,7 +1892,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         {
             tae_name = "taesd_qi21.embd";
         }
-        else if(sd_version_uses_wan_vae(tempver))
+        else if(bits.uses_wan_vae)
         {
             tae_name = "taesd_w21.embd";
         }
@@ -1790,7 +1915,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             printf("With TAE SD VAE: %s\n", kcpp_taesd_path.c_str());
         }
     }
-    if (!lp.photo_maker_path.empty() && tempver != VERSION_SDXL) {
+    if (!lp.photo_maker_path.empty() && !bits.is_sdxl) {
         printf("\nWARNING: PhotoMaker is only compatible with SDXL models. PhotoMaker will be disabled!\n");
         lp.photo_maker_path = "";
         klp.photomaker_enabled = false;
@@ -1820,7 +1945,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
 
     // Reconstruct exactly what the existing tokenizer classes need from the
     // selected text encoder's GGUF metadata, entirely in memory.
-    if (iswan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
+    if (bits.is_wan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
         const std::string tokenizer_gguf = !lp.t5xxl_path.empty() ? lp.t5xxl_path : lp.model_path;
         if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
             std::string tokenizer_error;
@@ -1837,7 +1962,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         }
     }
 
-    if (is_ltx && kcpp_main_tokenizer.empty()) {
+    if (bits.is_ltx && kcpp_main_tokenizer.empty()) {
         const std::string tokenizer_gguf = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
         if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
             std::string tokenizer_error;
@@ -1868,18 +1993,16 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     } else if (kcpp_tokenizer_path.empty()) {
         // Explicit tokenizer JSON wins. Models with built-in tokenizer assets
         // keep using them; GGUF metadata is only the final in-memory fallback.
-        const bool uses_baked_qwen = conditioner_is_llm && !has_tokenizer && !is_flux2 && !is_ernie && !is_ltx;
-        const bool uses_baked_mistral = is_flux2 || is_ernie;
         const bool baked_missing =
-            (uses_baked_qwen && resource_missing("qwen2_merges_utf8_c_str.embd")) ||
-            (uses_baked_mistral &&
+            (bits.uses_baked_qwen && resource_missing("qwen2_merges_utf8_c_str.embd")) ||
+            (bits.uses_baked_mistral &&
              (resource_missing("mistral2_merges_utf8_c_str.embd") || resource_missing("mistral2_vocab_json.embd")));
 
-        if (has_tokenizer || baked_missing) {
+        if (bits.needs_tokenizer || baked_missing) {
             const std::string tokenizer_gguf = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
             if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
                 std::string tokenizer_error;
-                const auto profile = is_mosi ? kcpp_sd::tokenizer_profile::MOSS_IMAGE
+                const auto profile = bits.is_moss ? kcpp_sd::tokenizer_profile::MOSS_IMAGE
                                              : kcpp_sd::tokenizer_profile::DEFAULT;
                 if (kcpp_sd::gguf_tokenizer_extractor::to_hf_json(tokenizer_gguf,
                                                                   kcpp_tokenizer_path,
@@ -1909,15 +2032,19 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         lp.tensor_type_rules = "^model.language_model.layers.[0-9]+.mlp.down_proj.weight=bf16";
     }
 
-    lp.flash_attn_mode = "off";
+    lp.attn_type = "off";
     if(klp.flash_attention) {
-        if(sd_version_is_qwen_image(tempver)) {
+        if(bits.is_qwenimg) {
             // edit 14feb, breaks qwen image edit (moved from diffusion_engine)
-            lp.flash_attn_mode = "on,te=off";
+            lp.attn_type = "flash,te=off";
         } else {
-            lp.flash_attn_mode = "on";
+            lp.attn_type = "flash";
         }
     }
+
+    // "cuda" is the default: set it to make it available to dgl
+    if (lp.rng_type.empty())
+        lp.rng_type = "cuda";
 
     //debug print
     // printf("\n\nclip_g: %s\nclip_l: %s\nclip_vision: %s\nllm: %s\nllm_vision: %s\nt5xxl: %s\ntaesd: %s\n",
@@ -1974,6 +2101,8 @@ static const LoadStr load_str[] = {
     {"split_mode",         "split_mode",                  &LoadParams::split_mode},
     {"conv_direct_mode",   "conv_direct_mode",            &LoadParams::conv_direct_mode},
     {"max_vram",           "max_vram",                    &LoadParams::max_vram},
+    {"model_args",         "model_args",                  &LoadParams::model_args},
+    {"rng_type",           "rng_type",                    &LoadParams::rng_type},
     {"upscaler_filename",  nullptr,                       &LoadParams::upscaler_filename},
     {nullptr,              "tensor_type_rules",           &LoadParams::tensor_type_rules},
 };
@@ -1988,9 +2117,396 @@ static const LoadI32 load_i32[] = {
 static const LoadBool load_bool[] = {
     {"use_mmap",           "enable_mmap",       &LoadParams::enable_mmap},
     {"auto_fit",           "auto_fit",          &LoadParams::auto_fit},
-    {"flash_attention",    "flash_attn_mode",   &LoadParams::flash_attention, false},
+    {"eager_load",         "eager_load",        &LoadParams::eager_load},
+    {"flash_attention",    "attn_type",         &LoadParams::flash_attention, false},
     {"taesd",              nullptr,             &LoadParams::taesd},
 };
+
+// --- DGL path --------------------------------------------------------------
+//
+// Build and run a DGL script for models or inference modes not directly
+// supported by the C API. A simpler load-time script is used to validate and
+// cache the models at load time.
+
+// a DGL string literal for an embedded value (prompt, path, backend, ...)
+static std::string dgl_quote(const std::string& s) {
+    return sd::api::literal(nlohmann::json(s));
+}
+
+static std::string dgl_named(const char* name, const std::string& value) {
+    return std::string{"    "} + name + " = " + value + "\n";
+}
+
+template<typename T>
+static std::string dgl_var(const char* name, const T& value) {
+    std::string res;
+    if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
+        res = dgl_quote(value);
+    } else if constexpr (std::is_same_v<std::decay_t<T>, const char*> || std::is_same_v<std::decay_t<T>, char*>) {
+        res = dgl_quote(std::string(value ? value : ""));
+    } else {
+        res = std::to_string(value);
+    }
+    return dgl_named(name, res);
+}
+
+static std::string dgl_var(const char* name, bool value) {
+    return dgl_named(name, (value ? "true" : "false"));
+}
+
+static std::string dgl_var(const char* name, const std::vector<float>& values) {
+    std::stringstream ss;
+    ss << "[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) ss << ", ";
+        ss << values[i];
+    }
+    ss << "]";
+    return dgl_named(name, ss.str());
+}
+
+static float get_default_eta(sample_method_t method) {
+    switch (method) {
+        case EULER_A_SAMPLE_METHOD:
+        case DPMPP2S_A_SAMPLE_METHOD:
+        case ER_SDE_SAMPLE_METHOD:
+        case EULER_A_CFG_PP_SAMPLE_METHOD:
+        case DPMPP2M_SDE_SAMPLE_METHOD:
+        case DPMPP2M_SDE_BT_SAMPLE_METHOD:
+            return 1.0f;
+        default:
+            return 0.0f;
+    }
+}
+
+// resolve a per-module option the way the library's generation templates do:
+// backend/params_backend/split_mode/attn_type/conv_direct_mode are loader
+// arguments, so a spec such as "main=vulkan,te=cpu" must be reduced to the
+// value that applies to this module
+static std::string dgl_module_option(const std::string& spec, SDBackendModule module,
+    bool (*parse)(const std::string&, SDBackendAssignment*, std::string*) = sd_parse_backend_assignment)
+{
+    if (spec.empty()) return {};
+    SDBackendAssignment assignment;
+    std::string error;
+    if (!parse(spec, &assignment, &error)) {
+        // the option spec was already validated when the context settled it
+        debugprintf("DGL: ignoring invalid option '%s': %s", spec.c_str(), error.c_str());
+        return {};
+    }
+    return assignment.get(module);
+}
+
+// the loader arguments that have the same value for every component, emitted as
+// flat top-level variables instead of fields of the component dicts
+static std::string dgl_global_vars(const SDLoadParams& lp, const ModelDefinition& definition) {
+    const std::string wtype = lp.wtype == SD_TYPE_COUNT ? "auto" : sd_type_name(lp.wtype);
+    return std::string{}
+        + dgl_var("family",            definition.id)
+        + dgl_var("wtype",             wtype)
+        + dgl_var("model_args",        lp.model_args)
+        + dgl_var("tensor_type_rules", lp.tensor_type_rules)
+        ;
+}
+
+// the loader arguments for one component, following the library's
+// component_bindings/loader_options (same values => same resource cache key).
+// Only the arguments that may differ between the components are kept here:
+// backend/params_backend/split_mode/attn_type/conv_direct_mode are
+// per-module assignment templates (e.g. "main=vulkan,te=cpu"), so each must be
+// reduced to the value that applies to this module. Defaults are filled in so
+// every argument is always present: DGL calls have no parameter splicing, and
+// an explicit default is equivalent to omitting it.
+static nlohmann::json dgl_component_options(const SDLoadParams& lp, SDBackendModule module)
+{
+    nlohmann::json options{{"backend", ""}, {"params_backend", ""}, {"split_mode", ""},
+                           {"attn_type", "auto"}, {"conv_direct_mode", "auto"}};
+    for (const auto& [key, value] : std::map<std::string, const std::string*>{
+             {"backend", &lp.backend}, {"params_backend", &lp.params_backend}, {"split_mode", &lp.split_mode}}) {
+        const auto selected = dgl_module_option(*value, module);
+        if (!selected.empty()) options[key] = selected;
+    }
+    if (const auto mode = dgl_module_option(lp.attn_type, module, sd_parse_attn_type_assignment); !mode.empty())
+        options["attn_type"] = mode;
+    if (const auto mode = dgl_module_option(lp.conv_direct_mode, module, sd_parse_conv_direct_assignment); !mode.empty())
+        options["conv_direct_mode"] = mode;
+    return options;
+}
+
+// the bound component paths/arguments; the variable names model_path and
+// vae_path stay aligned with the sd_get_generation_metadata extractor
+struct dgl_components {
+    std::string model_path;
+    std::string text_path;
+    std::string vae_path;
+    bool tae = false;
+    nlohmann::json model_options;
+    nlohmann::json text_options;
+    nlohmann::json vae_options;
+};
+
+static dgl_components dgl_load_components(const SDLoadParams& lp, const ModelDefinition& definition) {
+    dgl_components c;
+    // the diffusion model file when split, the combined checkpoint otherwise
+    c.model_path = lp.diffusion_model_path.empty() ? lp.model_path : lp.diffusion_model_path;
+    // llm_path is a context option naming the text encoder's main path, not a
+    // load_text_encoder argument (see docs/development/c_api.md); it falls back
+    // to the checkpoint and then to the other configured encoder paths
+    c.text_path = !lp.llm_path.empty() ? lp.llm_path
+                : !lp.model_path.empty() ? lp.model_path : std::string{};
+    for (const std::string* path : {&lp.clip_l_path, &lp.t5xxl_path, &lp.clip_g_path})
+        if (c.text_path.empty()) c.text_path = *path;
+
+    c.tae = !lp.taesd_path.empty();
+    c.vae_path = c.tae ? lp.taesd_path
+               : !lp.vae_path.empty() ? lp.vae_path
+               : !lp.model_path.empty() ? lp.model_path : c.model_path;
+
+    c.model_options = dgl_component_options(lp, SDBackendModule::DIFFUSION);
+
+    c.text_options = dgl_component_options(lp, SDBackendModule::TE);
+    for (const auto& [key, value] : std::map<std::string, const std::string*>{
+             {"tokenizer", &lp.tokenizer}, {"vision_path", &lp.llm_vision_path},
+             {"connectors_path", &lp.embeddings_connectors_path}, {"t5_path", &lp.t5xxl_path},
+             {"clip_l_path", &lp.clip_l_path}, {"clip_g_path", &lp.clip_g_path}})
+        c.text_options[key] = *value;
+    // LTX and P-H3 take the projection from the main model file
+    c.text_options["projection_path"] =
+        (sd_version_is_ltxav(definition.version) || definition.version == VERSION_P_H3_IMAGE) ? c.model_path : "";
+
+    c.vae_options = dgl_component_options(lp, SDBackendModule::VAE);
+    c.vae_options["conv_scale"] =
+        (sd_version_is_sdxl(definition.version) && !c.tae && lp.vae_path.empty()) ? 0.03125 : 0.0;
+    return c;
+}
+
+// The component-specific loader arguments are grouped in one dict per component,
+// but the loaders themselves stay in main: DGL only accepts a resource argument
+// that is a literal or a literal binding at main's top level, so a load_* call
+// cannot be wrapped in a function. The three paths stay flat variables instead
+// of dict fields because sd_get_generation_metadata resolves arguments through
+// flat bindings and would drop the model/vae path from the infotext otherwise.
+// The options shared by every component are flat as well (see dgl_global_vars).
+static std::string dgl_load_vars(const dgl_components& c, const SDLoadParams& lp, const ModelDefinition& definition) {
+    return std::string{}
+        + dgl_var("model_path", c.model_path)
+        + dgl_var("text_path",  c.text_path)
+        + dgl_var("vae_path",   c.vae_path)
+        + dgl_global_vars(lp, definition)
+        + dgl_named("unet_options", sd::api::literal(c.model_options))
+        + dgl_named("text_encoder_options", sd::api::literal(c.text_options))
+        + dgl_named("vae_options", sd::api::literal(c.vae_options))
+        + dgl_var("use_unet_model", sd_version_is_unet(definition.version))
+        + dgl_var("use_tae", c.tae)
+        // rng_type is load-time for the C API, so keep it here
+        + dgl_var("rng_type", sd_field_value_or(lp.rng_type, std::string{"cuda"}))
+        ;
+}
+
+static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams& gp) {
+    int timestep_limit = sd_field_value_or(gp.shifted_timestep, 0);
+    return std::string{}
+        + dgl_var("prompt", gp.prompt)
+        + dgl_var("seed",   gp.seed)
+        + dgl_var("width",  gp.width)
+        + dgl_var("height", gp.height)
+        + dgl_var("steps",  sd_field_value_or(gp.sample_steps, 20))
+        + dgl_var("method", sd_field_value_or(gp.sample_method, std::string{"euler"}))
+        + dgl_var("scheduler",          sd_field_value_or(gp.scheduler, std::string{"discrete"}))
+        + dgl_var("use_custom_sigmas",  (gp.custom_sigmas.size() >= 2))
+        + dgl_var("custom_sigmas",      gp.custom_sigmas)
+        + dgl_var("eta",                sd_field_value_or(gp.eta, 1.0f))
+        + dgl_var("clip_skip",          sd_field_value_or(gp.clip_skip, -1))
+        + dgl_var("use_vae_tiling",     gp.dotile)
+        + dgl_var("use_vae_tile_size",  bool(gp.vae_tile_size > 0))
+        + dgl_var("tile_size_w",        std::max(gp.vae_tile_size, 0)) // 0 -> default
+        + dgl_var("tile_size_h",        std::max(gp.vae_tile_size, 0)) // 0 -> default
+        + dgl_var("use_timestep_limit", timestep_limit != 0)
+        + dgl_var("timestep_limit",     timestep_limit)
+        ;
+}
+
+// Loader block. This uses an intentionally fixed structure, with variations
+// controlled by the option dicts and controlling booleans.
+// (note these must stay inline under main due to dgl rules)
+static constexpr char dgl_loader_block[] = R"(
+    unet = if use_unet_model {
+        load_unet(model_path
+            , family = family, wtype = wtype
+            , backend = unet_options.backend, params_backend = unet_options.params_backend
+            , split_mode = unet_options.split_mode
+            , attn_type = unet_options.attn_type
+            , conv_direct_mode = unet_options.conv_direct_mode
+            , model_args = model_args
+            , tensor_type_rules = tensor_type_rules)
+    } else {
+        load_dit(model_path
+            , family = family, wtype = wtype
+            , backend = unet_options.backend, params_backend = unet_options.params_backend
+            , split_mode = unet_options.split_mode
+            , attn_type = unet_options.attn_type
+            , conv_direct_mode = unet_options.conv_direct_mode
+            , model_args = model_args
+            , tensor_type_rules = tensor_type_rules)
+    }
+    text = load_text_encoder(text_path
+        , family = family, wtype = wtype
+        , backend = text_encoder_options.backend, params_backend = text_encoder_options.params_backend
+        , split_mode = text_encoder_options.split_mode
+        , attn_type = text_encoder_options.attn_type
+        , conv_direct_mode = text_encoder_options.conv_direct_mode
+        , model_args = model_args
+        , tensor_type_rules = tensor_type_rules
+        , tokenizer = text_encoder_options.tokenizer
+        , vision_path = text_encoder_options.vision_path
+        , connectors_path = text_encoder_options.connectors_path
+        , t5_path = text_encoder_options.t5_path, clip_l_path = text_encoder_options.clip_l_path
+        , clip_g_path = text_encoder_options.clip_g_path
+        , projection_path = text_encoder_options.projection_path)
+    vae = if use_tae {
+        load_tae(vae_path
+            , family = family, wtype = wtype
+            , backend = vae_options.backend, params_backend = vae_options.params_backend
+            , split_mode = vae_options.split_mode
+            , attn_type = vae_options.attn_type
+            , conv_direct_mode = vae_options.conv_direct_mode
+            , model_args = model_args
+            , tensor_type_rules = tensor_type_rules)
+    } else {
+        load_vae(vae_path
+            , family = family, wtype = wtype
+            , backend = vae_options.backend, params_backend = vae_options.params_backend
+            , split_mode = vae_options.split_mode
+            , attn_type = vae_options.attn_type
+            , conv_direct_mode = vae_options.conv_direct_mode
+            , model_args = model_args
+            , tensor_type_rules = tensor_type_rules
+            , conv_scale = vae_options.conv_scale)
+    }
+)";
+
+static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version, const sd::api::GenerationModel* model = nullptr) {
+    const auto* definition = find_model_definition(version);
+    if (definition == nullptr) return {};
+    const auto components = dgl_load_components(lp, *definition);
+    std::string extra;
+    if (model) {
+        const auto& settings = model->config.context;
+        // Match the generation loaders so optional components share their cached weights.
+        auto load = [&](const char* loader, const std::string& path, SDBackendModule module) {
+            if (path.empty()) return;
+            const auto options = sd::api::loader_options(settings, module, *definition);
+            extra += std::string("    ") + loader + "(" + dgl_quote(path) + sd::api::arguments(options) + ")\n";
+        };
+        using sd::api::text;
+        // ControlNet and the Wan S2V audio encoder depend on request inputs.
+        // Let generation load them when a control image or driving audio is supplied.
+        if (sd::api::supports_generation(*definition, true)) {
+            if (sd_version_is_wan(version) || sd_version_is_lingbot_video(version))
+                load("load_dit", text(settings.high_noise_diffusion_model_path), SDBackendModule::DIFFUSION);
+            if (model->wan_vision_condition && !model->wan_vace && version != VERSION_WAN2_2_S2V)
+                load("load_vision_encoder", text(settings.clip_vision_path), SDBackendModule::TE);
+            if (sd_version_is_ltxav(version) || version == VERSION_MINIMAX_H3) {
+                const auto audio_vae = text(settings.audio_vae_path);
+                load("load_audio_vae", audio_vae.empty() ? model->embedded_audio_vae : audio_vae, SDBackendModule::VAE);
+            }
+        } else if (sd_version_is_ideogram4(version)) {
+            load("load_dit", text(settings.uncond_diffusion_model_path), SDBackendModule::DIFFUSION);
+        }
+    }
+    return
+        std::string{}
+        + "var {\n"
+        + dgl_load_vars(components, lp, *definition)
+        + "}\n"
+        + "fn main() {\n"
+        + dgl_loader_block
+        + extra
+        + "    return { unet = unet, text = text, vae = vae }\n"
+        + "}\n";
+}
+
+static constexpr char dgl_generation_block[] = R"(
+    shape = latent_shape(vae, width = width, height = height)
+    base  = tensor::zeros(shape)
+    rng   = make_rng(rng_type, seed = seed)
+    pos_text = encode_prompt(text, prompt, width = width, height = height, clip_skip = clip_skip)
+    sampling_predict = predictor(unet, pos_text)
+    sigmas = if use_custom_sigmas { tensor::vector(custom_sigmas) }
+             else {make_sigmas(sampling_predict, latent = base, steps = steps, scheduler = scheduler)}
+    start  = add_noise(sampling_predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    predict = if use_timestep_limit {
+        args = { predict = sampling_predict, timestep_limit = timestep_limit }
+        predictor(unet, pos_text, transform = nitrofusion_step, transform_args = args)
+    } else {
+        predictor(unet, pos_text)
+    }
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng, eta = eta)
+    tiling = tiling(enabled = use_vae_tiling, tile_size_w = tile_size_w, tile_size_h = tile_size_h)
+    pixels = vae_decode(vae, unet_to_vae_latents(vae, latent), tiling = tiling)
+    return { image = pixels }
+)";
+
+static constexpr char dgl_generation_functions[] = R"(
+fn nitrofusion_step(step, options) {
+    time_scale = options.timestep_limit / 1000
+    timestep = math::min(math::round(step.timestep * time_scale), 999)
+    t = timestep / 999
+    sigma = t_to_sigma(options.predict, t)
+    scales = denoiser_scalings(options.predict, sigma)
+    skip = scales.skip_scale * step.input_scale / scales.input_scale
+    return { timestep = timestep, skip_scale = skip, output_scale = scales.output_scale }
+}
+)";
+
+static std::string dgl_generation_script(const SDLoadParams& lp, const SDGenParams& gp, SDVersion version) {
+    const auto* definition = find_model_definition(version);
+    if (definition == nullptr) return {};
+    const auto components = dgl_load_components(lp, *definition);
+    std::string s = std::string{""}
+        + "var {\n"
+        + dgl_load_vars(components, lp, *definition)
+        + dgl_generation_vars(lp, gp)
+        + "}\n"
+        + dgl_generation_functions
+        + "fn main() {\n"
+        + dgl_loader_block
+        + dgl_generation_block
+        + "}\n";
+    return s;
+}
+
+static std::string add_line_numbers(const std::string& script) {
+    std::istringstream input(script);
+    std::ostringstream output;
+    std::string line;
+    int line_num = 1;
+    while (std::getline(input, line)) {
+        output << std::right << std::setw(3) << line_num++
+               << ": " << line << '\n';
+    }
+    return output.str();
+}
+
+// validate the DGL scripts with dummy parameters
+static bool check_dgl_scripts() {
+    SDLoadParams lp;
+    lp.model_path = "/model.safetensors";
+    SDGenParams gp;
+    gp.prompt = "test prompt";
+    gp.seed = 0;
+    gp.width = 1024;
+    gp.height = 1024;
+    gp.sample_steps = 20;
+    for (const std::string& script : {dgl_preload_script(lp, VERSION_SDXL), dgl_generation_script(lp, gp, VERSION_SDXL)}) {
+        if (sd_dgl_check(script.c_str(), false) != SD_STATUS_OK) {
+            printf("KCPP SD: DGL script check failed:\n%s", add_line_numbers(script).c_str());
+            printf("KCPP SD: %s\n", sd_dgl_error());
+            return false;
+        }
+    }
+    return true;
+}
 
 // settle the load parameters into a context option set and create the
 // context; only members present in the request are set (absent = library
@@ -2002,11 +2518,8 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
     if (opt == nullptr) {
         return nullptr;
     }
-    sd_opt_check("rng_type", sd_opt_set_string(opt, "rng_type", sd_rng_type_name(CUDA_RNG)));
-    sd_opt_check("model_args", sd_opt_set_string(opt, "model_args", "chroma_use_dit_mask=true"));
-    sd_opt_check("eager_load", sd_opt_set_bool(opt, "eager_load", true));
     sd_opt_check("lora_apply_mode", sd_opt_set_string(opt, "lora_apply_mode", sd_lora_apply_mode_name(lp.lora_apply_mode)));
-    sd_opt_check("flash_attn_mode", sd_opt_set_string(opt, "flash_attn_mode", lp.flash_attn_mode.c_str()));
+    sd_opt_check("attn_type", sd_opt_set_string(opt, "attn_type", lp.attn_type.c_str()));
     for (const auto& f : load_str) {
         if (f.out != nullptr && !(lp.*f.p).empty()) {
             sd_opt_check(f.out, sd_opt_set_string(opt, f.out, (lp.*f.p).c_str()));
@@ -2036,6 +2549,18 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
         const char* error = sd_get_last_error();
         printf("KCPP SD: sd_ctx_create failed (status %d)%s%s\n",
             (int)status, (error ? ": " : ""), (error ? error : ""));
+        ctx = nullptr;
+    } else {
+        // capabily query to validate the model
+        if (sd_ctx_supports_image_generation(ctx)) {
+            printf("\nKCPP SD: image model identified as \"%s\"\n", sd_get_model_version_name(ctx));
+        } else if (sd_ctx_supports_video_generation(ctx)) {
+            printf("\nKCPP SD: video model identified as \"%s\"\n", sd_get_model_version_name(ctx));
+        } else {
+            printf("\nKCPP SD: failed to query model capabilities\n");
+            sd_ctx_free(ctx);
+            ctx = nullptr;
+        }
     }
     sd_opt_free(opt); // the context retains its own configuration
     return ctx;
@@ -2142,7 +2667,12 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
         printf("Using mmap for I/O\n");
     }
     if(lp.auto_fit) {
-        printf("Using auto-fit");
+        printf("Using auto-fit\n");
+    }
+    if(lp.eager_load) {
+        printf("Loading models early\n");
+    } else {
+        printf("Loading models on demand\n");
     }
     if(lp.params_backend != "" && lp.params_backend != "CPU") {
         printf("Parameters backend assignment: \"%s\"\n", lp.params_backend.c_str());
@@ -2176,9 +2706,12 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
 
     // globals
     sddebugmode = inputs.debugmode;
-    set_sd_log_level(sddebugmode);
+    set_sd_log_level(sddebugmode, true);
     sd_is_quiet = inputs.quiet;
     set_sd_quiet(sd_is_quiet);
+
+    // validate the DGL script support early, before any model loading
+    if (!check_dgl_scripts()) return false;
 
     auto new_params = std::make_unique<SDParams>();
     SDLoadParams& lp = new_params->load_params;
@@ -2219,6 +2752,12 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         klp = static_cast<KcppLoadParams&>(lptmp);
     }
 
+    if (!lp.photo_maker_path.empty()) {
+        printf("\nError: Photomaker is currently unsupported (file: %s)!\n", lp.photo_maker_path.c_str());
+        fflush(stdout);
+        return false;
+    }
+
     kcpp_resolve_load_parameters(lp, klp);
 
     {
@@ -2237,30 +2776,50 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
     {
         // the full load aggregate, from the two stored halves
         LoadParams load_agg{lp, klp};
+        // the same context serves both the C API and the DGL generation: the
+        // preload caches the components with the arguments the generation
+        // templates use, so a DGL run reuses them instead of loading again
         new_params->sd_ctx = create_sd_context(load_agg, present);
+        if (new_params->sd_ctx == nullptr) {
+            printf("\nError: Image generation failed to setup!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
+            return false;
+        }
+        auto info_opt = get_model_info(new_params->sd_ctx);
+        if (!info_opt) {
+            printf("\nError: Image generation failed to probe the model, aborting load!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
+            return false;
+        }
+        const auto& info = klp.info = *info_opt;
+        // Preload the model components through the embedded DGL context (the
+        // context's own execution, configured by GenerationContext). The loader
+        // arguments mirror the library's generation bindings, so the generation
+        // reuses these cached components instead of loading its own copies.
+        try {
+            auto dgl_ctx = sd_ctx_get_dgl_ctx(new_params->sd_ctx);
+            const std::string script = dgl_preload_script(lp, info.version, &new_params->sd_ctx->engine->model);
+            debugprintf("Preloading models via DGL:\n%s", script.c_str());
+            sd_dgl_result_t* result = nullptr;
+            const sd_status_t prep_status = sd_dgl_run(dgl_ctx, script.c_str(), nullptr, 0, &result);
+            if (prep_status != SD_STATUS_OK) {
+                const char* error = sd_dgl_error();
+                printf("KCPP SD: DGL preload failed (status %d)%s%s\n",
+                        (int)prep_status, (error ? ": " : ""), (error ? error : ""));
+            }
+            if (result != nullptr) {
+                sd_dgl_result_free(result);
+            }
+            if (prep_status != SD_STATUS_OK) return false;
+        } catch (const std::exception& e) {
+            printf("KCPP SD: DGL preload failed: %s\n", e.what());
+            return false;
+        }
+        if (info.is_video_model) {
+            printf("\nSetting to Video Generation Mode!\n");
+        }
     }
 
-    if (new_params->sd_ctx == nullptr) {
-        printf("\nError: Image generation failed to setup!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
-        return false;
-    }
-
-    const auto& info = klp.info = get_model_info(new_params->sd_ctx);
-
-    if (info.is_video_model)
-    {
-        printf("\nSetting to Video Generation Mode!\n");
-    }
-
-    // preload the LoRAs with the initial multipliers
-    std::vector<sd_lora_t> lora_specs = klp.lora_map.get_lora_specs(klp.lora_dynamic && klp.lora_cache);
-    if(lora_specs.size()>0)
-    {
-        printf("  applying %zu LoRAs...\n", lora_specs.size());
-        set_lora_cache(new_params->sd_ctx, klp.lora_cache);
-        apply_loras(new_params->sd_ctx, lora_specs);
-        set_lora_cache(new_params->sd_ctx, false);
-    }
+    // load-time LoRAs stay in klp.lora_map and are merged (with their multipliers)
+    // into every generation's LoRA list in sdtype_generate (gp.lora_map = klp.lora_map)
 
     //load upscaler if provided
     if (klp.upscaler_filename!="") {
@@ -2295,10 +2854,12 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         }
     }
 
-    set_preview_images(0);
-
-    sd_set_progress_callback(progress_callback, nullptr);
-    sd_set_generation_progress_callback(new_params->sd_ctx, generation_progress_callback, nullptr);
+    // A single registration covers both the C API and the DGL path: the
+    // borrowed DGL context shares the context's callback registration.
+    // Preview stays disabled until a generation re-registers it; the model
+    // components were preloaded above, before this registration, so their
+    // loading bar was rendered by the library's built-in console progress.
+    set_progress_callback(new_params->sd_ctx, false);
 
     {
         std::lock_guard<std::mutex> lock(g_sd_params_mux);
@@ -2331,10 +2892,16 @@ static inline double round_for_info(double v) {
 static nlohmann::json parse_generation_info(const char* data) {
     if (data == nullptr)
         return nullptr;
+    // since dgl, sdcpp returns the dgl script instead of json
+    data = sd_get_generation_metadata(data);
+    if (data == nullptr) {
+        printf("KCPP SD: invalid generation info from sdcpp\n");
+        return nullptr;
+    }
     try {
         return nlohmann::json::parse(data);
     } catch (const nlohmann::json::exception& e) {
-        printf("KCPP SD: invalid generation info from sdcpp: %s\n", e.what());
+        printf("KCPP SD: invalid json generation info from sdcpp: %s\n", e.what());
         return nullptr;
     }
 }
@@ -2393,18 +2960,18 @@ static std::optional<int64_t> info_int64(const nlohmann::json& info, const std::
     return std::nullopt;
 }
 
-// the loaded model filenames are reported under "models", keyed by role
-static std::string info_model_name(const nlohmann::json& info, const char* key) {
-    auto models = info.find("models");
-    if (models == info.end() || !models->is_object())
-        return "";
-    auto it = models->find(key);
-    if (it == models->end() || !it->is_string() || it->get_ref<const std::string&>().empty())
-        return "";
-    return it->get<std::string>();
+static std::string friendly_model_name(std::filesystem::path model_path) {
+    return model_path.filename().string();
 }
 
-// the <lora:name:multiplier> line, reconstructed from the resolved loras list
+// the loaded model filenames are reported under the flat *_path keys
+static std::string info_model_name(const nlohmann::json& info, const char* key) {
+    auto v = info_str(info, key);
+    return v.has_value() && !v->empty() ? friendly_model_name(*v) : "";
+}
+
+// the <lora:name:multiplier> line, reconstructed from the metadata's loras
+// list (path/weight pairs)
 static std::string get_lora_meta_from_info(const nlohmann::json& info) {
     std::stringstream lora_meta;
     lora_meta << std::setprecision(6);
@@ -2412,7 +2979,7 @@ static std::string get_lora_meta_from_info(const nlohmann::json& info) {
     if (loras != info.end() && loras->is_array()) {
         for (const auto& lora : *loras) {
             auto path = lora.find("path");
-            auto mult = lora.find("multiplier");
+            auto mult = lora.find("weight");
             if (path == lora.end() || !path->is_string() || mult == lora.end() || !mult->is_number())
                 continue;
             const float multiplier = mult->get<float>();
@@ -2431,11 +2998,11 @@ static std::string get_image_info_text(const nlohmann::json& info, int seed_offs
         << "Prompt: " << info_str(info, "prompt").value_or("") + get_lora_meta_from_info(info);
     if (auto v = info_str(info, "negative_prompt"); v.has_value())
         ss << " | NegativePrompt: " << *v;
-    if (auto v = info_int(info, "sample_params.sample_steps"); v.has_value())
+    if (auto v = info_int(info, "steps"); v.has_value())
         ss << " | Steps: " << *v;
-    if (auto v = info_double(info, "sample_params.guidance.txt_cfg"); v.has_value())
+    if (auto v = info_double(info, "cfg_scale"); v.has_value())
         ss << " | CFGScale: " << *v;
-    if (auto v = info_double(info, "sample_params.guidance.distilled_guidance"); v.has_value())
+    if (auto v = info_double(info, "distilled_guidance"); v.has_value())
         ss << " | Guidance: " << *v;
     if (auto v = info_int64(info, "seed"); v.has_value())
         ss << " | Seed: " << (*v + seed_offset);
@@ -2444,28 +3011,23 @@ static std::string get_image_info_text(const nlohmann::json& info, int seed_offs
             ss << " | Size: " << *w << "x" << *h;
         }
     }
-    if (auto sampler = info_str(info, "sample_params.sample_method"); sampler.has_value()) {
+    if (auto sampler = info_str(info, "method"); sampler.has_value()) {
         ss << " | Sampler: " << *sampler;
-        if (auto scheduler = info_str(info, "sample_params.scheduler"); scheduler.has_value())
+        if (auto scheduler = info_str(info, "scheduler"); scheduler.has_value())
             ss << " " << *scheduler;
     }
-    if (auto v = info_double(info, "sample_params.eta"); v.has_value())
+    if (auto v = info_double(info, "eta"); v.has_value())
         ss << " | Eta: " << *v;
-    if (auto v = info_int(info, "sample_params.shifted_timestep"); v.has_value())
+    if (auto v = info_int(info, "shifted_timestep"); v.has_value())
         ss << " | Timestep Shift: " << *v;
-    if (auto v = info_double(info, "sample_params.flow_shift"); v.has_value())
+    if (auto v = info_double(info, "flow_shift"); v.has_value())
         ss << " | Flow Shift: " << *v;
     if (auto v = info_int(info, "clip_skip"); v.has_value())
         ss << " | Clip skip: " << *v;
-    std::string model = info_model_name(info, "model");
-    if (model.empty())
-        model = info_model_name(info, "diffusion_model");
-    if (!model.empty())
+    if (auto model = info_model_name(info, "model_path"); !model.empty())
         ss << " | Model: " << model;
-    if (auto vae = info_model_name(info, "vae"); !vae.empty())
+    if (auto vae = info_model_name(info, "vae_path"); !vae.empty())
         ss << " | VAE: " << vae;
-    if (auto tae = info_model_name(info, "taesd"); !tae.empty())
-        ss << " | TAE: " << tae;
     ss << " | Version: KoboldCpp";
     return ss.str();
 }
@@ -2486,34 +3048,28 @@ static nlohmann::json build_result_jsoninfo(const nlohmann::json& jsonresults) {
             jsoninfo["width"] = *v;
         if (auto v = info_int(geninfo, "height"); v.has_value())
             jsoninfo["height"] = *v;
-        if (auto v = info_int(geninfo, "sample_params.sample_steps"); v.has_value())
+        if (auto v = info_int(geninfo, "steps"); v.has_value())
             jsoninfo["steps"] = *v;
-        if (auto v = info_double(geninfo, "sample_params.guidance.txt_cfg"); v.has_value())
+        if (auto v = info_double(geninfo, "cfg_scale"); v.has_value())
             jsoninfo["cfg_scale"] = *v;
-        if (auto v = info_double(geninfo, "sample_params.eta"); v.has_value())
+        if (auto v = info_double(geninfo, "eta"); v.has_value())
             jsoninfo["eta"] = *v;
         if (auto v = info_int(geninfo, "clip_skip"); v.has_value())
             jsoninfo["clip_skip"] = *v;
         if (auto v = info_double(geninfo, "strength"); v.has_value())
             jsoninfo["denoising_strength"] = *v;
-        if (auto v = info_str(geninfo, "sample_params.sample_method"); v.has_value())
+        if (auto v = info_str(geninfo, "method"); v.has_value())
             jsoninfo["sampler_name"] = *v;
         {
             nlohmann::json extra = nlohmann::json::object();
-            if (auto v = info_str(geninfo, "sample_params.scheduler"); v.has_value())
+            if (auto v = info_str(geninfo, "scheduler"); v.has_value())
                 extra["Schedule type"] = *v;
             if (!extra.empty())
                 jsoninfo["extra_generation_params"] = extra;
         }
-        std::string model = info_model_name(geninfo, "model");
-        if (model.empty())
-            model = info_model_name(geninfo, "diffusion_model");
-        if (!model.empty())
+        if (auto model = info_model_name(geninfo, "model_path"); !model.empty())
             jsoninfo["sd_model_name"] = model;
-        std::string vae = info_model_name(geninfo, "vae");
-        if (vae.empty())
-            vae = info_model_name(geninfo, "taesd");
-        if (!vae.empty())
+        if (auto vae = info_model_name(geninfo, "vae_path"); !vae.empty())
             jsoninfo["sd_vae_name"] = vae;
         jsoninfo["lora_meta"] = get_lora_meta_from_info(geninfo);
         jsoninfo["version"] = "KoboldCpp";
@@ -2759,22 +3315,24 @@ void sdtype_abort_generation() {
         std::lock_guard<std::mutex> lock(geninfo.mux);
         geninfo.aborted = true;
         geninfo.gendata.status = 0;
-        geninfo.gendata.preview = "";
-        geninfo.preview_requested = false;
-        geninfo.preview_enabled = false;
+        release_preview_frames();
     }
     {
         std::lock_guard<std::mutex> lock(g_sd_params_mux);
         // safe to call while holding the mutex: it's a signal-safe flag store
-        sd_cancel_generation(sd_params ? sd_params->sd_ctx : nullptr, SD_CANCEL_ALL);
+        if (sd_params) {
+            // the DGL run is not tracked by the engine's cancellation flag
+            sd_dgl_ctx_cancel(sd_ctx_get_dgl_ctx(sd_params->sd_ctx));
+            sd_cancel_generation(sd_params->sd_ctx, SD_CANCEL_ALL);
+        }
     }
 }
 
 // field-row binding for the sd_generate payload: one row per wire
-// parameter, binding the JSON key (in), the upstream sd_opt key (out;
-// nullptr = kcpp-only, never forwarded) and the IR member. The
-// decode loop walks the rows with one strict sdjson_get each. Explicit:
-// sample_method/scheduler (string -> enum), images (base64 decode), loras
+// parameter, binding the JSON key (in; nullptr = not decoded from the
+// payload), the upstream sd_opt key (out; nullptr = kcpp-only, never
+// forwarded) and the IR member. The decode loop walks the rows with one
+// strict sdjson_get each. Explicit: images (base64 decode), loras
 // the kcpp wire format spells the DIT cache mode "cache-dit"; the sdcpp
 // option value is "cache_dit"
 static std::string dec_cache_mode(const std::string& s) {
@@ -2786,7 +3344,7 @@ struct GenStr   { const char* in; const char* out; std::string              SDGe
 struct GenF32   { const char* in; const char* out; float                    SDGenParams::* p; };
 struct GenI32   { const char* in; const char* out; int                      SDGenParams::* p; };
 struct GenI64   { const char* in; const char* out; int64_t                  SDGenParams::* p; };
-struct GenBool  { const char* in; const char* out; bool                     SDGenParams::* p; };
+struct GenBool  { const char* in; const char* out; int                      SDGenParams::* p; };
 struct GenVecStr{ const char* in; const char* out; std::vector<std::string> SDGenParams::* p; };
 struct GenImage { const char* in; const char* out; KcppImage                SDGenParams::* p; };
 struct GenImages{ const char* in; const char* out; KcppImages               SDGenParams::* p; };
@@ -2795,7 +3353,8 @@ static const GenStr gen_str[] = {
     // in key             out key (sd_opt)                      IR member
     {"prompt",           "prompt",                              &SDGenParams::prompt},
     {"negative_prompt",  "negative_prompt",                     &SDGenParams::negative_prompt},
-    {"ref_image_args",   "ref_image_args",                      &SDGenParams::ref_image_args},
+    {"sample_method",    "sample.method",                       &SDGenParams::sample_method},
+    {"scheduler",        "sample.scheduler",                    &SDGenParams::scheduler},
     {"extra_sample_args","sample.args",                         &SDGenParams::extra_sample_args},
     {"cache_mode",       "cache.mode",                          &SDGenParams::cache_mode, dec_cache_mode},
     {"cache_options",    nullptr,                               &SDGenParams::cache_options},
@@ -2814,7 +3373,7 @@ static const GenI32 gen_i32[] = {
     {"shifted_timestep",  "sample.shifted_timestep",             &SDGenParams::shifted_timestep},
     {"clip_skip",         "clip_skip",                           &SDGenParams::clip_skip},
     {"vid_req_frames",    nullptr,                               &SDGenParams::vid_req_frames},
-    {"video_output_type",nullptr,                               &SDGenParams::vid_output_type},
+    {"video_output_type", nullptr,                               &SDGenParams::vid_output_type},
     {"vid_fps",           nullptr,                               &SDGenParams::vid_fps},
 };
 static const GenI64 gen_i64[] = {
@@ -2826,6 +3385,8 @@ static const GenBool gen_bool[] = {
     {"flip_mask",         nullptr,                               &SDGenParams::img_flip_mask},
     {"upscale",           nullptr,                               &SDGenParams::upscale},
     {"remove_limits",     nullptr,                               &SDGenParams::remove_limits},
+    {"preview_enabled",   nullptr,                               &SDGenParams::preview_enabled},
+    {"img2img_fallback",  nullptr,                               &SDGenParams::img2img_fallback},
 };
 static const GenVecStr gen_vec_str[] = {
     {"ref_audios",        nullptr,                               &SDGenParams::vid_ref_audios},
@@ -2840,43 +3401,70 @@ static const GenImages gen_images[] = {
     {"extra_images",     nullptr,                               &SDGenParams::img_extra_images},
 };
 
-// tracking keys of the rows rewritten/settled outside the table loops
-// (must match the `out` key of the row)
-static constexpr char TRACK_REF_IMAGE_ARGS[] = "ref_image_args";
-static constexpr char TRACK_CFG_SCALE[]      = "sample.guidance.txt_cfg";
-static constexpr char TRACK_SAMPLE_STEPS[]   = "sample.steps";
-static constexpr char TRACK_WIDTH[]          = "width";
-static constexpr char TRACK_HEIGHT[]         = "height";
-
-// settle the shared table fields onto a generation option set: only members
-// present in the request are set (absent = library default); rows without an
-// sd_opt key (kcpp-only) are skipped
-static void settle_gen_tables(sd_opt_t* opt, const SDGenParams& gp, const std::set<std::string>& present)
+// settle the generation options onto an sd.cpp option set
+// only set fields are forwarded, leaving the others as the library default
+static void settle_gen_options(sd_opt_t* opt, const SDGenParams& gp)
 {
     for (const auto& f : gen_str) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_string(opt, f.out, (gp.*f.p).c_str()));
         }
     }
     for (const auto& f : gen_f32) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_float(opt, f.out, gp.*f.p));
         }
     }
     for (const auto& f : gen_i32) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_int(opt, f.out, gp.*f.p));
         }
     }
     for (const auto& f : gen_i64) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_int(opt, f.out, gp.*f.p));
         }
     }
     for (const auto& f : gen_bool) {
-        if (sd_check_key(present, f.out)) {
-            sd_opt_check(f.out, sd_opt_set_bool(opt, f.out, gp.*f.p));
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
+            sd_opt_check(f.out, sd_opt_set_bool(opt, f.out, (gp.*f.p) != 0));
         }
+    }
+    if (!gp.custom_sigmas.empty()) {
+        sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
+    }
+    sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
+    if (gp.vae_tile_size > 0) {
+        sd_opt_check("vae_tiling.tile_size_w", sd_opt_set_int(opt, "vae_tiling.tile_size_w", gp.vae_tile_size));
+        sd_opt_check("vae_tiling.tile_size_h", sd_opt_set_int(opt, "vae_tiling.tile_size_h", gp.vae_tile_size));
+    }
+    if (gp.dotile) {
+        sd_opt_check("vae_tiling.temporal_tiling", sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true));
+    }
+    parse_cache_options(opt, gp.cache_mode, gp.cache_options);
+    // the library tracks previously applied LoRAs and applies the
+    // difference at each gen: an empty list unapplies all
+    sd_opt_check("loras", sd_opt_set_loras(opt, "loras", gp.loras.data(), gp.loras.size()));
+    set_images_opt(opt, "ref_images", gp.reference_imgs);
+
+    if (gp.is_vidgen) {
+        if (gp.vid_req_frames > 0) {
+            sd_opt_check("video_frames", sd_opt_set_int(opt, "video_frames", gp.vid_req_frames));
+        }
+        if (gp.vid_fps > 0) {
+            sd_opt_check("fps", sd_opt_set_int(opt, "fps", gp.vid_fps));
+        }
+        set_audios_opt(opt, "ref_audios", gp.ref_audios);
+        set_image_opt(opt, "init_image", gp.vid_start_frame);
+        set_image_opt(opt, "end_image", gp.vid_end_frame);
+    } else {
+        if (gp.is_img2img) {
+            // the input and mask were fitted (and the mask completed/flipped)
+            // while resolving the parameters
+            set_image_opt(opt, "init_image", gp.img_init_image);
+            set_image_opt(opt, "mask_image", gp.img_mask);
+        }
+        set_images_opt(opt, "photomaker.id_images", gp.photomaker_imgs);
     }
 }
 
@@ -2888,29 +3476,140 @@ static void settle_gen_tables(sd_opt_t* opt, const SDGenParams& gp, const std::s
 // upstream structs (the API transition tracks them as a set of defined keys).
 // Returns an empty string on success, otherwise the user-visible error.
 static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const KcppLoadParams& klp,
-                                                      PromptImageRef& prompt_image_ref,
-                                                      std::set<std::string>& present)
+                                                      PromptImageRef& prompt_image_ref)
 {
-    // ref_image_args: auto-resize prefix, forced edit mode when a preset is given
-    if (gp.ref_image_args.find("preset") != std::string::npos) {
-        gp.force_image_edit = true;
-        if(!sd_is_quiet && sddebugmode==1) {
-            printf("ref_image_args=\"%s\", forcing edit mode", gp.ref_image_args.c_str());
+    // early check for explicitly provided parameters, before the
+    // resolution below potentially changes them
+    const bool maybe_passthrough = (
+            (sd_field_value_or(gp.sample_steps, 2) <= 1) &&
+            (sd_field_value_or(gp.vid_req_frames, 2) <= 1) &&
+            (sd_field_value_or(gp.strength, 1.f) <= 0.f));
+
+    const auto& info = klp.info;
+
+    sample_method_t sample_method = str_to_sample_method(gp.sample_method.c_str());
+    scheduler_t scheduler = str_to_scheduler(gp.scheduler.c_str());
+
+    gp.cfg_scale = sd_field_value_or(gp.cfg_scale, 7.0f);
+
+    if (!gp.remove_limits && info.is_flux1)
+    {
+        if (gp.cfg_scale != 1.0f) {
+            debugprintf("Flux: clamping CFG Scale to 1\n");
+            gp.cfg_scale = 1.0f;
         }
     }
-    gp.ref_image_args = "resize_before_vae=on" + ((gp.ref_image_args.empty() ? "" : ",") + gp.ref_image_args);
-    // always rewritten: settle it even when the request gave no value
-    present.insert(TRACK_REF_IMAGE_ARGS);
+
+    if(!gp.remove_limits && info.is_zimage)
+    {
+        if (gp.cfg_scale > 4.0f)
+        {
+            debugprintf("Z-Image: clamping CFG Scale to 4.0 to preserve quality\n");
+            gp.cfg_scale = 4.0f;
+        }
+    }
+
+    if(info.is_sdxs)
+    {
+        if (!sd_field_is_set(gp.sample_steps)) {
+            gp.sample_steps = 1;
+        }
+        if(gp.cfg_scale != 1.0f || sd_field_value_or(gp.sample_steps, 2) > 1)
+        {
+            debugprintf("SDXS: clamping steps and cfg to 1\n");
+            gp.cfg_scale = 1.0f;
+            gp.sample_steps = 1;
+        }
+        // A custom sigma list determines the real sampler iteration count and
+        // would otherwise bypass the SDXS one-step restriction above. A
+        // two-value list already represents one step and remains valid.
+        if (gp.custom_sigmas.size() > 2) {
+            debugprintf("SDXS: ignoring custom sigma schedule with more than 1 step\n");
+            gp.custom_sigmas.clear();
+        }
+    }
+
+    if (!gp.custom_sigmas.empty()) {
+        // a custom sigma list overrides scheduler and sample steps
+        int len = (int)gp.custom_sigmas.size() - 1;
+        if (len == 0) {
+            debugprintf("Ignoring single-element custom sigmad list: it needs at least two elements\n");
+            gp.custom_sigmas.clear();
+        } else {
+            if (sd_field_value_or(gp.sample_steps, 0) != len) {
+                if (sd_field_is_set(gp.sample_steps)) {
+                    debugprintf("Setting step count to custom sigmas length - 1\n");
+                }
+                gp.sample_steps = len;
+            }
+            if (scheduler != scheduler_t::SCHEDULER_COUNT) {
+                debugprintf("Clearing scheduler, overridden by custom sigmas\n");
+                scheduler = scheduler_t::SCHEDULER_COUNT;
+            }
+        }
+    }
+
+    if (sd_field_is_set(gp.shifted_timestep)) {
+        if (gp.shifted_timestep < 0 || gp.shifted_timestep > 1000) {
+            // avoid degenerate cases
+            debugprintf("invalid shifted_timestep=%d: it should be between 1 and 1000", gp.shifted_timestep);
+            sd_field_reset(gp.shifted_timestep);
+        } else if (!info.is_sdxl) {
+            debugprintf("shifted_timestep is only supported on SDXL; disabling");
+            sd_field_reset(gp.shifted_timestep);
+        } else if (gp.shifted_timestep == 0) {
+            // skip on non-DGL path
+            sd_field_reset(gp.shifted_timestep);
+        }
+    }
+    gp.dgl_mode = sd_field_is_set(gp.shifted_timestep) ? DGL_SHIFTED_TIMESTEP : DGL_DISABLED;
+    if (gp.dgl_mode == DGL_SHIFTED_TIMESTEP) {
+        if (sample_method == sample_method_t::SAMPLE_METHOD_COUNT) {
+            sample_method = EULER_A_SAMPLE_METHOD;
+        }
+        if (scheduler == scheduler_t::SCHEDULER_COUNT) {
+            if (gp.custom_sigmas.size() == 0) {
+                scheduler = SGM_UNIFORM_SCHEDULER;
+            }
+        }
+        // the C API resolves an unset eta per method (src/api/generation_program.cpp),
+        // but the DGL builtin default is a flat 1 (src/dgl/bindings/registration.cpp):
+        // resolve it like sd.cpp, and always pass it, so it is reported
+        // correctly in the generation metadata
+        gp.eta = sd_field_value_or(gp.eta, get_default_eta(sample_method));
+        // a custom sigma list already settled the step count (len - 1) and
+        // cleared the scheduler in the block above; the recipe step clamp
+        // applies to make_sigmas schedules only
+        if (gp.custom_sigmas.empty()) {
+            if (!sd_field_is_set(gp.sample_steps)) {
+                gp.sample_steps = 1;
+            } else if (gp.sample_steps < 1 || gp.sample_steps > 2) {
+                // a second step could be used to improve quality
+                debugprintf("shifted timestep model: clamping steps to [1, 2]");
+                gp.sample_steps = std::clamp(gp.sample_steps, 1, 2);
+            }
+        }
+        // just for consistency: the script doesn't even support cfg
+        if (sd_field_value_or(gp.cfg_scale, 1.0f) != 1.0f) {
+            debugprintf("shifted timestep model: forcing cfg to 1");
+        }
+        gp.cfg_scale = 1.0f;
+    }
+
+    // drop parameters that are known to have no effect on this model
+    if (!info.is_dit) {
+        sd_field_reset(gp.flow_shift);
+    }
+    if (!info.has_clip_skip) {
+        sd_field_reset(gp.clip_skip);
+    }
 
     gp.loras = gp.lora_map.get_lora_specs();
 
-    gp.req_width = gp.width;
-    gp.req_height = gp.height;
+    gp.force_image_edit = !sd_field_value_or(gp.img2img_fallback, 1);
 
-    const auto& info = klp.info;
     gp.is_vidgen = info.is_video_model;
     const bool supports_reference_images = (gp.is_vidgen || info.supports_ref_image || info.is_kontext || klp.photomaker_enabled);
-    const bool remove_limits = gp.remove_limits;
 
     // <image:N>/<image:+N> prompt tags reference gp.img_extra_images by position
     // and route the images to the VLM conditioner; images will be removed from
@@ -2925,14 +3624,12 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
         prompt_image_ref.zero_based = image_tags.zero_based;
         if (image_tags.has_tags) {
-            if (klp.has_llm_vision) {
+            if (info.has_llm_vision) {
                 vision_tags_active = true;
             } else {
                 // the conditioner can't see images: replace the tags with plain
                 // references (upstream would abort the generation)
-                if (!sd_is_quiet && sddebugmode == 1) {
-                    printf("\nKCPP SD: replacing <image:...> tags with plain references, the model has no vision encoder\n");
-                }
+                debugprintf("\nKCPP SD: replacing <image:...> tags with plain references, the model has no vision encoder\n");
                 gp.prompt = strip_image_tags(gp.prompt, image_tags.zero_based);
                 gp.negative_prompt = strip_image_tags(gp.negative_prompt, image_tags.zero_based);
             }
@@ -2940,53 +3637,6 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     }
 
     gp.is_img2img = gp.img_init_image.valid();
-
-    if (!remove_limits && info.is_flux1)
-    {
-        if (gp.cfg_scale != 1.0f) {
-            // clamp cfg scale
-            if (!sd_is_quiet && sddebugmode) {
-                printf("Flux: clamping CFG Scale to 1\n");
-            }
-            gp.cfg_scale = 1.0f;
-            present.insert(TRACK_CFG_SCALE);
-        }
-    }
-
-    if(!remove_limits && info.is_zimage)
-    {
-        if(gp.cfg_scale > 4.0f)
-        {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("Z-Image: clamping CFG Scale to 4.0 to preserve quality\n");
-            }
-            gp.cfg_scale = 4.0f;
-            present.insert(TRACK_CFG_SCALE);
-        }
-    }
-
-    if(info.is_sdxs)
-    {
-        if(gp.cfg_scale > 1.0f || gp.sample_steps > 1)
-        {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("SDXS: clamping steps and cfg to 1\n");
-            }
-            gp.cfg_scale = 1.0f;
-            gp.sample_steps = 1;
-            present.insert(TRACK_CFG_SCALE);
-            present.insert(TRACK_SAMPLE_STEPS);
-        }
-        // A custom sigma list determines the real sampler iteration count and
-        // would otherwise bypass the SDXS one-step restriction above. A
-        // two-value list already represents one step and remains valid.
-        if (gp.custom_sigmas.size() > 2) {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("SDXS: ignoring custom sigma schedule with more than 1 step\n");
-            }
-            gp.custom_sigmas.clear();
-        }
-    }
 
     bool redirect_single_reference_to_img2img = (
             // we are not doing img2img already
@@ -3003,9 +3653,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         gp.is_img2img = true;
         gp.img_init_image = gp.img_extra_images[0];
         gp.img_extra_images.clear();
-        if (!sd_is_quiet && sddebugmode == 1) {
-            printf("Switching reference image to img2img\n");
-        }
+        debugprintf("Switching reference image to img2img\n");
     }
 
     if (gp.is_vidgen && !gp.vid_start_frame.valid() && gp.is_img2img && !gp.img_mask.valid())
@@ -3013,6 +3661,9 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         // no explicit video start frame: the img2img input becomes the video start frame
         std::swap(gp.vid_start_frame, gp.img_init_image);
     }
+
+    gp.width  = sd_field_value_or(gp.width, 512);
+    gp.height = sd_field_value_or(gp.height, 512);
 
     // limit by image side
     int img_hard_limit = 8192; // "large enough", just to simplify the code
@@ -3026,7 +3677,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     int hard_megapixel_res_limit = 2048; // hard area limit, no matter the config
     if (klp.img_soft_limit <= 0) {
         // default limit is model dependent: ~0.66 megapixel for SD1.5/SD2, 1 megapixel for most models
-        img_soft_limit = (info.is_sd1 || info.is_sd2)?832:1024;
+        img_soft_limit = info.uses_sd1_vae?832:1024;
     } else {
         // force img_side_min <= limit <= hard_megapixel_res_limit
         img_soft_limit = std::max(std::min(klp.img_soft_limit, hard_megapixel_res_limit), img_side_min);
@@ -3035,12 +3686,14 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     // unet is limited to multiples of 64; dit models vary
     int spatial_multiple = info.spatial_multiple;
 
-    sd_fix_resolution(gp.width, gp.height, img_hard_limit, img_soft_limit, spatial_multiple);
-    if (gp.req_width != gp.width || gp.req_height != gp.height) {
-        printf("\nKCPP SD: Requested dimensions %dx%d changed to %dx%d\n",
-            gp.req_width, gp.req_height, gp.width, gp.height);
-        present.insert(TRACK_WIDTH);
-        present.insert(TRACK_HEIGHT);
+    {
+        int req_width  = gp.width;
+        int req_height = gp.height;
+        sd_fix_resolution(gp.width, gp.height, img_hard_limit, img_soft_limit, spatial_multiple);
+        if (req_width != gp.width || req_height != gp.height) {
+            printf("\nKCPP SD: Requested dimensions %dx%d changed to %dx%d\n",
+                    req_width, req_height, gp.width, gp.height);
+        }
     }
 
     // trigger tiling by image area, the memory used for the VAE buffer is 6656 bytes per image pixel, default 768x768
@@ -3121,10 +3774,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
                         float factor = sqrtf((float)res_lim_crash / ((float)src.w * (float)src.h));
                         uint32_t tgtx = (uint32_t)(src.w * factor);
                         uint32_t tgty = (uint32_t)(src.h * factor);
-                        if (!sd_is_quiet && sddebugmode == 1)
-                        {
-                            printf("\nResized RefImg %ux%u to %ux%u", src.w, src.h, tgtx, tgty);
-                        }
+                        debugprintf("\nResized RefImg %ux%u to %ux%u", src.w, src.h, tgtx, tgty);
                         image = src.resize(tgtx, tgty, 3);
                     }
                 }
@@ -3180,10 +3830,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
             }
         }
 
-        if(!sd_is_quiet && sddebugmode==1)
-        {
-            printf("\nImageGen References: RefImg=%zu Wan=%zu Photomaker=%zu\n",gp.reference_imgs.size(),legacy_video_imgs.size(),gp.photomaker_imgs.size());
-        }
+        debugprintf("\nImageGen References: RefImg=%zu Wan=%zu Photomaker=%zu\n",gp.reference_imgs.size(),legacy_video_imgs.size(),gp.photomaker_imgs.size());
     }
 
     if (gp.is_vidgen)
@@ -3214,10 +3861,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     const bool has_minimax_references = info.is_minimaxh3 && (gp.reference_imgs.size() > 0 || gp.ref_audios.size() > 0);
     if(has_minimax_keyframes && has_minimax_references)
     {
-        if(!sd_is_quiet && sddebugmode==1)
-        {
-            printf("\nMiniMax-H3: keyframes and Ref2VA references cannot be mixed; using reference media and ignoring keyframes.\n");
-        }
+        debugprintf("\nMiniMax-H3: keyframes and Ref2VA references cannot be mixed; using reference media and ignoring keyframes.\n");
         gp.vid_start_frame = KcppImage{};
         gp.vid_end_frame = KcppImage{};
         legacy_video_imgs.clear();
@@ -3238,11 +3882,52 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
     }
 
+    // video request fields settle to their defaults when absent
+    gp.vid_req_frames  = sd_field_value_or(gp.vid_req_frames, 0);
+    gp.vid_output_type = sd_field_value_or(gp.vid_output_type, 0);
+    gp.vid_fps         = sd_field_value_or(gp.vid_fps, 0);
+
     // a passthrough request returns the input image instead of generating
-    gp.is_passthrough = (gp.sample_steps<=1 && gp.strength<=0 && gp.is_img2img && gp.vid_req_frames<=1 && gp.img_extra_images.size()==0);
+    gp.is_passthrough = maybe_passthrough && gp.is_img2img && gp.img_extra_images.size()==0;
     if (gp.is_passthrough && !gp.vid_start_frame.valid() && !gp.img_init_image.valid()) {
         return "KCPP SD: load image from memory failed!";
     }
+
+    if (!gp.is_passthrough && gp.dgl_mode == DGL_SHIFTED_TIMESTEP) {
+        // text-to-image only: media inputs were a viable path pre-DGL, so reject them
+        if (gp.is_img2img || gp.img_init_image.valid() || gp.img_mask.valid() ||
+                gp.img_extra_images.size() > 0 ||
+                gp.vid_start_frame.valid() || gp.vid_end_frame.valid()) {
+            return "KCPP SD: shifted-timestep mode is currently supported in text-to-image only";
+        }
+        // LoRAs are unsupported in the DGL path
+        if (gp.lora_map.items.size() > 0) {
+            return "KCPP SD: LoRAs are currently not supported with shifted-timestep mode";
+        }
+    }
+
+    // strength is used for image-to-image and for video
+    if (gp.is_img2img || gp.is_vidgen) {
+        gp.strength = std::clamp(sd_field_value_or(gp.strength, 0.75f), 0.0f, 1.0f);
+    } else {
+        sd_field_reset(gp.strength);
+    }
+
+    if (!sd_field_is_set(gp.seed) || gp.seed < 0) {
+        // resolve the seed in a similar way to sd.cpp, but truncate it to make
+        // it easier to reproduce on clients (e.g. Javascript)
+        // this is just for resilience: Python does something similar already
+        std::random_device entropy;
+        gp.seed = int64_t(entropy() & ((1 << 30) - 1));
+    }
+
+    gp.sample_steps = sd_field_value_or(gp.sample_steps, 20);
+
+    // normalize and settle sampler and scheduler, that could have been changed above
+    gp.sample_method = sample_method != sample_method_t::SAMPLE_METHOD_COUNT
+        ? sd_sample_method_name(sample_method) : "";
+    gp.scheduler = scheduler != scheduler_t::SCHEDULER_COUNT
+        ? sd_scheduler_name(scheduler) : "";
 
     return {};
 }
@@ -3259,12 +3944,11 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             {
                 std::lock_guard<std::mutex> lock(geninfo.mux);
                 geninfo.gendata.status = 0;
-                geninfo.gendata.preview = "";
-                geninfo.preview_requested = false;
-                geninfo.preview_enabled = false;
+                release_preview_frames();
                 geninfo.aborted = false;
             }
-            set_preview_images(0);
+            // the run is over and the context is idle: drop the preview options
+            set_progress_callback(sd_params ? sd_params->sd_ctx : nullptr, false);
         }
     } cleanup_info_on_exit;
 
@@ -3279,9 +3963,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     SDGenParams gp;
     gp.lora_map = klp.lora_map;
 
-    // tracking keys of the fields present in the request payload: the settle
-    // forwards only these (absent = library default)
-    std::set<std::string> present;
     {
         SdErrors errors;
         nlohmann::json payload = sdjson_parse_payload(inputs.params_json, errors);
@@ -3291,30 +3972,24 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 std::string s;
                 if (sdjson_get(s, f.in, payload, errors)) {
                     gp.*f.p = f.dec ? f.dec(s) : s;
-                    sd_track_key(present, f.out);
                 }
             }
             for (const auto& f : gen_f32)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_i32)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_i64)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
-            for (const auto& f : gen_bool)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
+            for (const auto& f : gen_bool) {
+                bool b;
+                if (sdjson_get(b, f.in, payload, errors)) gp.*f.p = b ? 1 : 0;
+            }
             for (const auto& f : gen_vec_str)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_image)
-                if (sdjson_get_image(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get_image(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_images)
-                if (sdjson_get_images(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
-
-            // sample_method / scheduler: JSON string -> enum on decode
-            std::string sample_method, scheduler;
-            sdjson_get(sample_method, "sample_method", payload, errors);
-            sdjson_get(scheduler, "scheduler", payload, errors);
-            gp.sample_method = str_to_sample_method(sample_method.c_str());
-            gp.scheduler = str_to_scheduler(scheduler.c_str());
+                sdjson_get_images(gp.*f.p, f.in, payload, errors);
 
             if (klp.lora_dynamic) {
                 sdjson_get_loras("loras", payload, errors, gp.lora_map);
@@ -3339,34 +4014,37 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     {
         std::lock_guard<std::mutex> lock(geninfo.mux);
         geninfo.start_time = std::chrono::steady_clock::now();
-        geninfo.steps = gp.sample_steps;
-        geninfo.preview_requested = false;
-        geninfo.preview_enabled = false;
+        geninfo.steps = sd_field_value_or(gp.sample_steps, 20);
+        geninfo.preview_enabled = gp.preview_enabled;
+        release_preview_frames();
         geninfo.aborted = false;
         geninfo.gendata = {};
         geninfo.gendata.status = 1;
-        set_preview_images(1);
     }
+
+    // Register the progress callback while the context is idle: the preview
+    // options are copied into the run and stay fixed for its whole duration
+    set_progress_callback(sd_params->sd_ctx, gp.preview_enabled);
 
     sd_ctx_t* sd_ctx = sd_params->sd_ctx; // protected by no_concurrency mutex
 
     PromptImageRef prompt_image_ref;
-    std::string resolve_error = kcpp_resolve_generation_parameters(gp, klp, prompt_image_ref, present);
+    std::string resolve_error = kcpp_resolve_generation_parameters(gp, klp, prompt_image_ref);
     if (!resolve_error.empty()) {
         return sd_generation.error(resolve_error.c_str());
     }
-    // strength applies to image-to-image and to every video request; a txt2img
-    // request leaves it at the library default (as the per-kind settle gates did)
-    if (!gp.is_img2img && !gp.is_vidgen)
-        present.erase("strength");
 
+    // the DGL path rejects media inputs in the branch below, so the ref stays
+    // empty there
     struct CleanupImageCallbackOnExit {
         sd_ctx_t* sd_ctx;
         ~CleanupImageCallbackOnExit() {
-            sd_set_prompt_image_callback(sd_ctx, nullptr, nullptr);
+            if (sd_ctx != nullptr) sd_set_prompt_image_callback(sd_ctx, nullptr, nullptr);
         }
     } cleanup_image_callback_onexit{sd_ctx};
-    sd_set_prompt_image_callback(sd_ctx, prompt_image_from_refs, &prompt_image_ref);
+    if (sd_ctx != nullptr) {
+        sd_set_prompt_image_callback(sd_ctx, prompt_image_from_refs, &prompt_image_ref);
+    }
 
     if(!gp.is_passthrough && !sd_is_quiet && sddebugmode==1) {
         if (gp.loras.size() > 0) {
@@ -3395,6 +4073,47 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         printf("\n[%s] No generation triggered, passthrough mode.\n", get_timestamp_str().c_str());
         fflush(stdout);
     }
+    else if (gp.dgl_mode == DGL_SHIFTED_TIMESTEP)
+    {
+
+        std::string ts = get_timestamp_str();
+        if (!sd_is_quiet) {
+            printf("\n[%s] Generating Image (DGL shifted-timestep)\n", ts.c_str());
+        }
+        fflush(stdout);
+
+        const std::string script = dgl_generation_script(sd_params->load_params, gp, sd_params->kcpp_load_params.info.version);
+        debugprintf("Executing DGL script:\n%s", script.c_str());
+
+        sd_dgl_result_t* dgl_result = nullptr;
+        const sd_status_t status = sd_dgl_run(sd_ctx_get_dgl_ctx(sd_params->sd_ctx), script.c_str(), nullptr, 0, &dgl_result);
+        if (status != SD_STATUS_OK || dgl_result == nullptr) {
+            if (dgl_result != nullptr) sd_dgl_result_free(dgl_result);
+            dgl_result = nullptr;
+            printf("KCPP SD: DGL generation failed (status %d): %s\n",
+                (int)status, sd_dgl_error());
+        }
+
+        if (dgl_result != nullptr) {
+            const sd_tensor_t* img = sd_dgl_result_tensor(dgl_result, "image");
+            if (img != nullptr) {
+                result_images.push_back(KcppImage::from_tensor(img));
+                nlohmann::json jsonresult = parse_generation_info(script.c_str());
+                // the extractor does not know about the timestep shift (and,
+                // for a TAE, it sees no load_vae call); fill both in
+                if (jsonresult.is_object()) {
+                    jsonresult["shifted_timestep"] = gp.shifted_timestep;
+                    const std::string& taesd = sd_params->load_params.taesd_path;
+                    if (!taesd.empty()) {
+                        jsonresult["vae_path"] = friendly_model_name(taesd);
+                    }
+                }
+                jsonresults.push_back(std::move(jsonresult));
+                generated_num_results = 1;
+            }
+            sd_dgl_result_free(dgl_result);
+        }
+    }
     else if(gp.is_vidgen)
     {
         std::string ts = get_timestamp_str();
@@ -3404,54 +4123,18 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         }else{
             printf("\n[%s] Generating (%d st.)\n",ts.c_str(),gp.sample_steps);
         }
-
         fflush(stdout);
 
-        // settle the resolved parameters into the video generation options;
-        // only request-present fields are set (absent = library default)
+        auto* opt = sd_vid_gen_opt_create();
+        settle_gen_options(opt, gp);
         sd_result_t* vid_result = nullptr;
-        {
-            auto* opt = sd_vid_gen_opt_create();
-            settle_gen_tables(opt, gp, present);
-            if (gp.vid_req_frames > 0) {
-                sd_opt_check("video_frames", sd_opt_set_int(opt, "video_frames", gp.vid_req_frames));
-            }
-            if (gp.vid_fps > 0) {
-                sd_opt_check("fps", sd_opt_set_int(opt, "fps", gp.vid_fps));
-            }
-            if (!gp.custom_sigmas.empty()) {
-                sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
-            }
-            if (gp.sample_method != sample_method_t::SAMPLE_METHOD_COUNT) {
-                sd_opt_check("sample.method", sd_opt_set_string(opt, "sample.method", sd_sample_method_name(gp.sample_method)));
-            }
-            if (gp.scheduler != scheduler_t::SCHEDULER_COUNT) {
-                sd_opt_check("sample.scheduler", sd_opt_set_string(opt, "sample.scheduler", sd_scheduler_name(gp.scheduler)));
-            }
-            sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
-            if (gp.vae_tile_size > 0) {
-                sd_opt_check("vae_tiling.tile_size_w", sd_opt_set_int(opt, "vae_tiling.tile_size_w", gp.vae_tile_size));
-                sd_opt_check("vae_tiling.tile_size_h", sd_opt_set_int(opt, "vae_tiling.tile_size_h", gp.vae_tile_size));
-            }
-            if (gp.dotile) {
-                sd_opt_check("vae_tiling.temporal_tiling", sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true));
-            }
-            parse_cache_options(opt, gp.cache_mode, gp.cache_options);
-            // the library tracks previously applied LoRAs and applies the
-            // difference at each gen: an empty list unapplies all
-            sd_opt_check("loras", sd_opt_set_loras(opt, "loras", gp.loras.data(), gp.loras.size()));
-            set_images_opt(opt, "ref_images", gp.reference_imgs);
-            set_audios_opt(opt, "ref_audios", gp.ref_audios);
-            set_image_opt(opt, "init_image", gp.vid_start_frame);
-            set_image_opt(opt, "end_image", gp.vid_end_frame);
 
-            sd_status_t status = sd_generate_video(sd_ctx, opt, &vid_result);
-            sd_opt_free(opt); // the option set is consumed (or rejected) by now
-            if (status != SD_STATUS_OK || vid_result == nullptr) {
-                if (vid_result != nullptr) {
-                    sd_result_free(vid_result);
-                    vid_result = nullptr;
-                }
+        sd_status_t status = sd_generate_video(sd_ctx, opt, &vid_result);
+        sd_opt_free(opt); // the option set is consumed (or rejected) by now
+        if (status != SD_STATUS_OK || vid_result == nullptr) {
+            if (vid_result != nullptr) {
+                sd_result_free(vid_result);
+                vid_result = nullptr;
             }
         }
 
@@ -3460,7 +4143,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             std::stringstream ss;
             ss  << "\nVID PROMPT:" << gp.prompt
                 << "\nNPROMPT:"   << gp.negative_prompt
-                << "\nCLPSKP:"   << gp.clip_skip
                 << "\nSIZE:"     << gp.width << "x" << gp.height
                 << "\nSTEP:"     << gp.sample_steps
                 << "\nSEED:"     << gp.seed
@@ -3472,7 +4154,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 << "\n\n";
             printf("%s", ss.str().c_str());
         }
-
         fflush(stdout);
 
         generated_audio = KcppAudio{};
@@ -3499,12 +4180,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                     }
                 }
             }
-            if(!sd_is_quiet && sddebugmode==1)
-            {
-                printf("\nRequested Vid Frames: %d, Generated Vid Frames: %d\n",gp.vid_req_frames, generated_num_results);
-                if (output_fps != gp.vid_fps) {
-                    printf("\nRequested FPS: %d, Generated FPS: %d\n", gp.vid_fps, output_fps);
-                }
+            debugprintf("\nRequested Vid Frames: %d, Generated Vid Frames: %d\n",gp.vid_req_frames, generated_num_results);
+            if (output_fps != gp.vid_fps) {
+                debugprintf("\nRequested FPS: %d, Generated FPS: %d\n", gp.vid_fps, output_fps);
             }
             gp.vid_fps = output_fps;
         }
@@ -3518,59 +4196,25 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         }else{
             printf("\n[%s] Generating (%d st.)\n",ts.c_str(),gp.sample_steps);
         }
-
         fflush(stdout);
 
-        // settle the resolved parameters into the image generation options;
-        // only request-present fields are set (absent = library default)
-        sd_result_t* img_result = nullptr;
-        {
-            auto* opt = sd_img_gen_opt_create();
-            settle_gen_tables(opt, gp, present);
-            if (gp.is_img2img) {
-                // the input and mask were fitted (and the mask completed/flipped)
-                // while resolving the parameters
-                set_image_opt(opt, "init_image", gp.img_init_image);
-                set_image_opt(opt, "mask_image", gp.img_mask);
-            }
-            if (!gp.custom_sigmas.empty()) {
-                sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
-            }
-            if (gp.sample_method != sample_method_t::SAMPLE_METHOD_COUNT) {
-                sd_opt_check("sample.method", sd_opt_set_string(opt, "sample.method", sd_sample_method_name(gp.sample_method)));
-            }
-            if (gp.scheduler != scheduler_t::SCHEDULER_COUNT) {
-                sd_opt_check("sample.scheduler", sd_opt_set_string(opt, "sample.scheduler", sd_scheduler_name(gp.scheduler)));
-            }
-            sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
-            if (gp.vae_tile_size > 0) {
-                sd_opt_check("vae_tiling.tile_size_w", sd_opt_set_int(opt, "vae_tiling.tile_size_w", gp.vae_tile_size));
-                sd_opt_check("vae_tiling.tile_size_h", sd_opt_set_int(opt, "vae_tiling.tile_size_h", gp.vae_tile_size));
-            }
-            if (gp.dotile) {
-                sd_opt_check("vae_tiling.temporal_tiling", sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true));
-            }
-            parse_cache_options(opt, gp.cache_mode, gp.cache_options);
-            // the library tracks previously applied LoRAs and applies the
-            // difference at each gen: an empty list unapplies all
-            sd_opt_check("loras", sd_opt_set_loras(opt, "loras", gp.loras.data(), gp.loras.size()));
-            set_images_opt(opt, "ref_images", gp.reference_imgs);
-            set_images_opt(opt, "photomaker.id_images", gp.photomaker_imgs);
+        auto* opt = sd_img_gen_opt_create();
+        settle_gen_options(opt, gp);
 
-            sd_status_t status = sd_generate_image(sd_ctx, opt, &img_result);
-            sd_opt_free(opt); // the option set is consumed (or rejected) by now
-            if (status != SD_STATUS_OK || img_result == nullptr) {
-                if (img_result != nullptr) {
-                    sd_result_free(img_result);
-                    img_result = nullptr;
-                }
+        // txt2img and img2img differ only by what the settle put in
+        // init_image/mask, so both use the same call
+        sd_result_t* img_result = nullptr;
+        sd_status_t status = sd_generate_image(sd_ctx, opt, &img_result);
+        sd_opt_free(opt); // the option set is consumed (or rejected) by now
+        if (status != SD_STATUS_OK || img_result == nullptr) {
+            if (img_result != nullptr) {
+                sd_result_free(img_result);
+                img_result = nullptr;
             }
         }
 
         fflush(stdout);
 
-        // txt2img and img2img differ only by what the settle put in
-        // init_image/mask, so both use the same call
         if (img_result != nullptr) {
             result_owner.adopt(img_result);
             generated_num_results = (int)result_owner.size();
@@ -3579,6 +4223,19 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 jsonresults.push_back(parse_generation_info(result_owner.generation_info(i)));
             }
         }
+    }
+
+    // the dgl metadata extractor reports only a core parameter set: add the request-provided
+    // sampling parameters it leaves out, so they still reach the infotext
+    for (auto& info : jsonresults) {
+        if (info.is_null())
+            continue;
+        if (sd_field_is_set(gp.distilled_guidance))
+            info["distilled_guidance"] = round_for_info(gp.distilled_guidance);
+        if (sd_field_is_set(gp.shifted_timestep))
+            info["shifted_timestep"] = gp.shifted_timestep;
+        if (sd_field_is_set(gp.flow_shift))
+            info["flow_shift"] = round_for_info(gp.flow_shift);
     }
 
     if (generated_num_results < 0) {
@@ -3619,10 +4276,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         //if multiframe, make a video
         if (!result_images.empty() && result_images.at(0).valid())
         {
-            if(!sd_is_quiet && sddebugmode==1)
-            {
-                printf("\nSaving video buffer, VIDEO_OUTPUT_TYPE=%d...",gp.vid_output_type);
-            }
+            debugprintf("\nSaving video buffer, VIDEO_OUTPUT_TYPE=%d...",gp.vid_output_type);
             const bool output_gif  = gp.vid_output_type == 0 || gp.vid_output_type == 2;
             const bool output_webp = gp.vid_output_type == 3 || gp.vid_output_type == 4;
             const bool output_avi  = gp.vid_output_type == 1 || gp.vid_output_type == 2 || gp.vid_output_type == 4;
@@ -3728,61 +4382,45 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     return sd_generation.outputs(1);
 }
 
-static void step_callback(int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data)
+static constexpr uint32_t preview_max_dimension = 128;
+
+// base64 form of the preview frames: a PNG for a single frame, an animated GIF
+// for several; empty on failure. Frames are clamped to preview_max_dimension
+// (fit() is a no-op for frames that already fit).
+static std::string encode_preview_frames(const KcppImages& images)
 {
-    step = step < 0 ? -step : step;
-    std::lock_guard<std::mutex> lock(geninfo.mux);
-    if (geninfo.aborted) {
-        return;
+    if (images.empty()) {
+        return "";
     }
-    double step_time = get_time_delta(geninfo.start_time);
-
-    bool should_encode_preview = false;
-    {
-        if (geninfo.gendata.status <= 1) {
-            geninfo.gendata.status = 2;
-            if (geninfo.preview_requested && !geninfo.preview_enabled) {
-                geninfo.preview_enabled = true;
-                set_preview_images(2);
-            } else {
-                set_preview_images(0);
-            }
+    if (images.size() == 1) {
+        const KcppImage frame = images.at(0).fit(preview_max_dimension);
+        return frame.valid() ? frame.png_base64() : "";
+    }
+    KcppImages clamped;
+    for (size_t i = 0; i < images.size(); ++i) {
+        const KcppImage frame = images.at(i).fit(preview_max_dimension);
+        if (!frame.valid()) {
+            return "";
         }
-        geninfo.gendata.step = is_noisy ? 0 : step;
-        geninfo.gendata.step_time = step_time;
-        should_encode_preview = !is_noisy && geninfo.preview_enabled;
+        clamped.push_back(frame);
     }
-
-    if (!should_encode_preview) {
-        return;
-    }
-
-    std::string preview;
-    if (frames != nullptr && frame_count > 0) {
-        constexpr uint32_t preview_max_dimension = 128;
-        const KcppImages preview_images =
-            KcppImages::from_tensors(frames, frame_count, preview_max_dimension);
-        if (!preview_images.empty()) {
-            if (frame_count == 1) {
-                preview = preview_images.at(0).png_base64();
-            } else {
-                preview = preview_images.gif_base64(16);
-            }
-        }
-    }
-
-    {
-        geninfo.gendata.step = step;
-        geninfo.gendata.step_time = step_time;
-        geninfo.gendata.preview = preview;
-    }
+    return clamped.gif_base64(16);
 }
 
-void sdtype_request_ongoing_generation_preview()
+// Retains the denoised preview frames that ride on the "sampling" progress
+// event; the consumer converts them to base64 on demand. The caller holds
+// geninfo.mux.
+static void handle_preview_frames(const sd_tensor_t* const* frames, int frame_count)
 {
-    std::lock_guard<std::mutex> lock(geninfo.mux);
-    if (!geninfo.aborted && geninfo.gendata.status != 0 && !geninfo.preview_requested) {
-        geninfo.preview_requested = true;
+    if (frames == nullptr || frame_count <= 0) {
+        return;
+    }
+    // the event frames are borrowed until the callback returns; retain them
+    // so the consumer can convert them later
+    release_preview_frames();
+    geninfo.preview_frames.reserve(frame_count);
+    for (int i = 0; i < frame_count; ++i) {
+        geninfo.preview_frames.emplace_back(sd_tensor_retain(frames[i]), sd_tensor_free);
     }
 }
 
@@ -3890,7 +4528,7 @@ sd_info_outputs sdtype_get_info()
     return output;
 }
 
-sd_info_outputs sdtype_get_ongoing_generation_info()
+sd_info_outputs sdtype_get_ongoing_generation_info(int preview)
 {
     double elapsed_time = 0.0;
     int steps = 0;
@@ -3899,6 +4537,22 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         std::lock_guard<std::mutex> lock(geninfo.mux);
         gendata = geninfo.gendata;
         steps = geninfo.steps;
+        if (preview && !geninfo.preview_frames.empty()) {
+            // convert and encode the retained frames here, while holding the
+            // lock: the frames are released right after, so the encode and
+            // the release must not race with the next step replacing them
+            // (this typically overlaps with the next generation step, which
+            // takes far longer than the encoding). When skipping, the frames
+            // are left retained for a later call that wants the preview
+            KcppImages imgs;
+            KcppImages::from_tensors(imgs, geninfo.preview_frames,
+                                     preview_max_dimension);
+            release_preview_frames();
+            if (!imgs.empty()) {
+                geninfo.gendata.preview = encode_preview_frames(imgs);
+                gendata.preview = geninfo.gendata.preview;
+            }
+        }
         if (gendata.status != 0) {
             elapsed_time = get_time_delta(geninfo.start_time);
         }
@@ -3919,7 +4573,7 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         j["status"] = "idle";
     else
         j["status"] = "UNKNOWN";
-    j["preview"] = gendata.preview;
+    j["preview"] = preview ? gendata.preview : "";
 
     static thread_local std::string recent_info;
     recent_info = j.dump();
