@@ -226,7 +226,7 @@ if (LLAMA_HIPBLAS)
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
         file(GLOB SRCS "ggml/src/ggml-cuda/template-instances/mmf*.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
-        add_compile_definitions(GGML_USE_HIP GGML_USE_CUDA GGML_HIP_NO_VMM)
+        add_compile_definitions(GGML_USE_HIP GGML_USE_CUDA GGML_HIP_NO_VMM ENGINE_GGML_HIP_BACKEND)
 
         list(APPEND GGML_SOURCES_ROCM
             ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-f16.cu
@@ -294,10 +294,12 @@ if (LLAMA_HIPBLAS)
         set_source_files_properties(otherarch/ggml_v2-cuda-legacy.cu PROPERTIES LANGUAGE CXX)
         target_link_libraries(ggml-v2-legacy-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
 
-        if (MSVC)
+        if(WIN32)
             foreach(target ggml-rocm ggml-v2-rocm ggml-v3-rocm ggml-v2-legacy-rocm)
                 target_include_directories(${target} BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/rocm")
-                target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-xhip>")
+                if(MSVC)
+                    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-xhip>")
+                endif()
             endforeach()
         endif()
 

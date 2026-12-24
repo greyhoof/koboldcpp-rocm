@@ -83,7 +83,7 @@ set_target_properties(tinylibwebp PROPERTIES
     C_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON)
 
-if(NOT MSVC)
+if(NOT MSVC AND NOT LLAMA_HIPBLAS)
     target_link_libraries(tinylibwebp PUBLIC m)
 endif()
 

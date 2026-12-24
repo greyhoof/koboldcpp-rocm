@@ -21,7 +21,7 @@ Before you begin, make sure you have the following prerequisites:
 - [w64devkit](https://github.com/skeeto/w64devkit)
 - [ROCm SDK for your architecture](https://stable.repo.amd.com/rocm/core/tarball/)
   - If you have an RX 9000 series card, you want a `dist-windows-gfx120X-all` package
-  - You can try building a multi-arch library, but I advise against it unless you want to distribute it
+  - You can try building a multi-arch library, but I advise against it unless you want to distribute it because it takes a long time to build
 - [Latest AMD HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html)
 
 ## Preparation
