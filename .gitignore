@@ -174,5 +174,10 @@ bin/
 !kcpp_src/bin/**
 conda/
 
+# AMD files
+/amd_files/
+/amd_files/*
+
+
 # Jetbrains idea folder
 .idea/

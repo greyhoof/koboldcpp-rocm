@@ -80,3 +80,27 @@ Before you begin, make sure you have the following prerequisites:
     - `cmake --build . --config Release`
     - You can limit the amount of threads used by specifying the parameter -j with a number, e.g. to use 16 threads:
         - `cmake --build . --config Release -j 16`
+18. After a successful build, navigate to the root repo folder and generate the current version file
+    - `./kcpp_src/packaging/create_ver_file.bat`
+19. Generate the launcher binary
+    -  `PyInstaller  --onedir --noconfirm --clean --console --runtime-hook "./tools/kcpplauncherhook.py" --icon "./niko.ico" --version-file "./kcpp_src/packaging/version.txt" "./koboldcpp.py" -n "koboldcpp-launcher"`
+20. Prepare KoboldCPP files not included in repository (you can grab them from the matching extracted KoboldCPP release)
+    - vulkan-1.dll
+    - koboldcpp_default.dll
+    - koboldcpp_failsafe.dll
+    - koboldcpp_noavx2.dll
+    - koboldcpp_vulkan_noavx2.dll
+    - koboldcpp_vulkan.dll
+    - koboldcpp_vulkan_shaders.dll
+    - koboldcpp_vulkan_noext_shaders.dll
+21. Prepare AMD ROCm libraries needed for the package, these are part of the downloaded SDK
+    - Copy the folders `hipblaslt` and `rocblas` from `[ROCm SDK]/bin` to a subdirectory called `amd_files` in the project folder
+    - Copy the following DLLs from the same ROCm SDK folder to `amd_files`:
+        - amd_comgr.dll
+        - amdhip64_7.dll
+        - hipblas.dll
+        - libhipblaslt.dll
+        - rocblas.dll
+        - rocsolver.dll
+22. Generate the full package
+    `PyInstaller --noconfirm --onefile --clean --console --collect-all customtkinter --collect-all jinja2 --collect-all psutil --icon "./niko.ico" --add-data "./dist/koboldcpp-launcher/koboldcpp-launcher.exe;." --add-data "./kcpp_src/bin/simplecpuinfo.exe;." --add-data "./kcpp_src/bin/aria2c-win.exe;." --add-data "./kcpp_adapters;./kcpp_adapters" --add-data "./koboldcpp.py;." --add-data "./kcpp_src/json_to_gbnf.py;." --add-data "./LICENSE.md;." --add-data "./src/LLAMACPP_LICENSE;." --add-data "./embd_res;./embd_res" --add-data "./koboldcpp_default.dll;." --add-data "./koboldcpp_failsafe.dll;." --add-data "./koboldcpp_noavx2.dll;." --add-data "./koboldcpp_vulkan_noavx2.dll;." --add-data "./koboldcpp_vulkan.dll;." --add-data "./koboldcpp_vulkan_noext_shaders.dll;." --add-data "./koboldcpp_vulkan_shaders.dll;." --version-file "./kcpp_src/packaging/version.txt" --add-data "./simpleclinfo.exe;." --add-data "./OpenCL.dll;." --add-data "./vulkan-1.dll;." --add-data "./koboldcpp_hipblas.dll;." --add-data "./amd_files/hipblas.dll;." --add-data "./amd_files/rocblas.dll;." --add-data "./amd_files/rocblas;./rocblas" --add-data "./amd_files/hipblaslt;./hipblaslt" --add-data "./amd_files/libhipblaslt.dll;." --add-data "./amd_files/rocsolver.dll;." --add-data "./amd_files/amd_comgr.dll;." --add-data "./amd_files/amdhip64_7.dll;." --add-data "C:/Windows/System32/msvcp140.dll;." --add-data "C:/Windows/System32/vcruntime140_1.dll;." "./koboldcpp.py" -n "koboldcpp_rocm_full.exe"`
