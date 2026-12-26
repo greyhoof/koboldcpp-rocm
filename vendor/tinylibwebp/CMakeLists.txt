@@ -83,7 +83,8 @@ set_target_properties(tinylibwebp PROPERTIES
     C_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON)
 
-if(NOT MSVC AND NOT LLAMA_HIPBLAS)
+# Cannot link m when using MSVC or when building for ROCm on Windows
+if(NOT MSVC AND (LLAMA_HIPBLAS AND NOT WIN32))
     target_link_libraries(tinylibwebp PUBLIC m)
 endif()
 
