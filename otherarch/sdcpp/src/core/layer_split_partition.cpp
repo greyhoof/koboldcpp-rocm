@@ -73,28 +73,58 @@ namespace sd {
         return backend_index == 0 ? primary_backend_vram_limit : 0;
     }
 
-    static std::vector<int64_t> graph_cut_layer_split_backend_capacities(const std::vector<ggml_backend_t>& backends,
-                                                                         const std::vector<size_t>& backend_vram_limits,
-                                                                         size_t primary_backend_vram_limit) {
-        std::vector<int64_t> capacities(backends.size(), std::numeric_limits<int64_t>::max() / 4);
-        constexpr int64_t compute_headroom_bytes = 2ll * 1024 * 1024 * 1024;
-        for (size_t i = 0; i < backends.size(); i++) {
-            ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
-            size_t free_bytes = 0, total_bytes = 0;
-            if (dev != nullptr) {
-                ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+    // Capacity of a device without a memory estimate or configured limit.
+    static constexpr int64_t graph_cut_layer_split_unknown_capacity = std::numeric_limits<int64_t>::max() / 4;
+
+    // Whether filling the devices in order, each up to `fraction` of its capacity, places every
+    // segment. Mirrors the placement loop in partition_graph_cut_layer_split().
+    static bool graph_cut_layer_split_fits(const std::vector<int64_t>& segment_bytes,
+                                           const std::vector<int64_t>& capacities,
+                                           double fraction) {
+        size_t backend = 0;
+        int64_t used   = 0;
+        for (int64_t bytes : segment_bytes) {
+            while (backend + 1 < capacities.size() && bytes > 0 &&
+                   used + bytes > (int64_t)((double)capacities[backend] * fraction)) {
+                backend++;
+                used = 0;
             }
-            if (free_bytes > 0) {
-                capacities[i] = std::max<int64_t>((int64_t)free_bytes - compute_headroom_bytes, 0);
+            if (bytes > 0 && used + bytes > (int64_t)((double)capacities[backend] * fraction)) {
+                return false;
             }
-            size_t limit_bytes = graph_cut_layer_split_backend_vram_limit(backend_vram_limits,
-                                                                          i,
-                                                                          primary_backend_vram_limit);
-            if (limit_bytes > 0) {
-                capacities[i] = std::min<int64_t>(capacities[i], (int64_t)limit_bytes);
+            used += bytes;
+        }
+        return true;
+    }
+
+    // Fill limits that size the contiguous ranges in proportion to the device capacities: the same
+    // fraction of every capacity, as small as possible while all segments still fit. Filling the
+    // first device up to its capacity would leave only the fixed headroom for compute, which is too
+    // small for large video graphs. A fraction of 1 is plain capacity-based placement, so every
+    // layout that fits the capacities is still found.
+    static std::vector<int64_t> graph_cut_layer_split_fill_limits(const std::vector<int64_t>& segment_bytes,
+                                                                  const std::vector<int64_t>& capacities) {
+        const bool capacities_known = std::all_of(capacities.begin(), capacities.end(), [](int64_t capacity) {
+            return capacity < graph_cut_layer_split_unknown_capacity;
+        });
+        if (!capacities_known || !graph_cut_layer_split_fits(segment_bytes, capacities, 1.0)) {
+            return capacities;
+        }
+        double low  = 0.0;
+        double high = 1.0;
+        for (int i = 0; i < 32; i++) {
+            const double mid = (low + high) / 2;
+            if (graph_cut_layer_split_fits(segment_bytes, capacities, mid)) {
+                high = mid;
+            } else {
+                low = mid;
             }
         }
-        return capacities;
+        std::vector<int64_t> limits(capacities.size());
+        for (size_t i = 0; i < capacities.size(); i++) {
+            limits[i] = (int64_t)((double)capacities[i] * high);
+        }
+        return limits;
     }
 
     bool partition_graph_cut_layer_split(const char* desc,
@@ -142,32 +172,60 @@ namespace sd {
             return false;
         }
 
-        std::vector<int64_t> backend_capacities = graph_cut_layer_split_backend_capacities(split_backends,
-                                                                                           backend_vram_limits,
-                                                                                           primary_backend_vram_limit);
+        // Existing placements may already occupy the reported free VRAM. Reuse
+        // them; execution checks missing weights and reclaims memory as needed.
+        const bool reuse_assignments = std::all_of(seen_params.begin(), seen_params.end(), [&](ggml_tensor* param) {
+            return param_assignments.count(param) != 0;
+        });
+
+        std::vector<int64_t> backend_limits;
+        if (!reuse_assignments) {
+            constexpr uint64_t compute_headroom = 2ULL * 1024 * 1024 * 1024;
+            constexpr uint64_t unknown          = graph_cut_layer_split_unknown_capacity;
+            std::vector<int64_t> configured_limits;
+            std::vector<int64_t> total_capacities;
+            std::vector<int64_t> free_capacities;
+            for (size_t i = 0; i < split_backends.size(); ++i) {
+                const auto limit      = graph_cut_layer_split_backend_vram_limit(backend_vram_limits, i, primary_backend_vram_limit);
+                const auto configured = limit == 0 ? unknown : std::min<uint64_t>(limit, unknown);
+                size_t free_bytes = 0, total_bytes = 0;
+                auto device = ggml_backend_get_device(split_backends[i]);
+                if (device != nullptr) {
+                    ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+                }
+                configured_limits.push_back(configured);
+                const auto total = total_bytes == 0 ? configured : std::min<uint64_t>(total_bytes, configured);
+                total_capacities.push_back(total);
+                const auto free = free_bytes > 0 ? free_bytes - std::min<uint64_t>(free_bytes, compute_headroom) : total;
+                free_capacities.push_back(std::min(free, total));
+            }
+            if (!graph_cut_layer_split_fits(segment_param_bytes, configured_limits, 1.0)) {
+                LOG_ERROR("%s graph-cut layer split exceeds the configured VRAM limits", desc);
+                return false;
+            }
+            const auto* capacities = &free_capacities;
+            if (!graph_cut_layer_split_fits(segment_param_bytes, free_capacities, 1.0)) {
+                LOG_WARN("%s graph-cut layer split cannot place all segments using reported free VRAM. Trying placement with capacity reclamation",
+                         desc);
+                capacities = graph_cut_layer_split_fits(segment_param_bytes, total_capacities, 1.0)
+                                 ? &total_capacities
+                                 : &configured_limits;
+            }
+            backend_limits = graph_cut_layer_split_fill_limits(segment_param_bytes, *capacities);
+        }
 
         std::vector<ggml_backend_t> backend_by_segment(plan.segments.size(), split_backends[0]);
         size_t current_backend = 0;
         int64_t current_used   = 0;
         for (size_t seg_idx = 0; seg_idx < plan.segments.size(); seg_idx++) {
             int64_t bytes = segment_param_bytes[seg_idx];
-            while (current_backend + 1 < split_backends.size() &&
+            while (!reuse_assignments && current_backend + 1 < split_backends.size() &&
                    bytes > 0 &&
-                   current_used + bytes > backend_capacities[current_backend]) {
+                   current_used + bytes > backend_limits[current_backend]) {
                 current_backend++;
                 current_used = 0;
             }
-            if (bytes > 0 && current_used + bytes > backend_capacities[current_backend]) {
-                LOG_ERROR("%s graph-cut layer split: segment %zu needs %.1f MB on %s, but only %.1f MB is available under current VRAM limits",
-                          desc,
-                          seg_idx,
-                          (current_used + bytes) / (1024.0 * 1024.0),
-                          layer_split_backend_device_display_name(split_backends[current_backend]).c_str(),
-                          backend_capacities[current_backend] / (1024.0 * 1024.0));
-                return false;
-            }
             current_used += bytes;
-            backend_by_segment[seg_idx] = split_backends[current_backend];
 
             for (ggml_tensor* param : segment_params[seg_idx]) {
                 ggml_backend_t target_backend = split_backends[current_backend];
@@ -186,35 +244,39 @@ namespace sd {
                               ggml_get_name(param));
                     return false;
                 }
-                size_t backend_idx                               = (size_t)std::distance(split_backends.begin(), backend_it);
+                size_t backend_idx = (size_t)std::distance(split_backends.begin(), backend_it);
+                if (reuse_assignments) {
+                    current_backend = backend_idx;
+                }
                 assignment.first_segment_by_backend[backend_idx] = std::min(assignment.first_segment_by_backend[backend_idx], seg_idx);
                 assignment.last_segment_by_backend[backend_idx]  = std::max(assignment.last_segment_by_backend[backend_idx], seg_idx + 1);
                 assignment.tensors_by_backend[backend_idx].push_back(param);
                 assignment.bytes_by_backend[backend_idx] += (int64_t)ggml_nbytes(param);
             }
+            backend_by_segment[seg_idx] = split_backends[current_backend];
         }
 
         const int n_nodes = ggml_graph_n_nodes(gf);
         for (size_t seg_idx = 0; seg_idx < plan.segments.size(); seg_idx++) {
             ggml_backend_t backend = backend_by_segment[seg_idx];
             const auto& segment    = plan.segments[seg_idx];
-            for (int node_index : segment.internal_node_indices) {
+            auto assign_node       = [&](int node_index) {
                 if (node_index < 0 || node_index >= n_nodes) {
-                    continue;
+                    return;
                 }
                 ggml_tensor* node = ggml_graph_node(gf, node_index);
-                if (node != nullptr) {
+                if (node == nullptr) {
+                    return;
+                }
+                if (assignment.node_assignments.find(node) == assignment.node_assignments.end()) {
                     assignment.node_assignments[node] = backend;
                 }
+            };
+            for (int node_index : segment.internal_node_indices) {
+                assign_node(node_index);
             }
             for (int node_index : segment.output_node_indices) {
-                if (node_index < 0 || node_index >= n_nodes) {
-                    continue;
-                }
-                ggml_tensor* node = ggml_graph_node(gf, node_index);
-                if (node != nullptr) {
-                    assignment.node_assignments[node] = backend;
-                }
+                assign_node(node_index);
             }
         }
 
@@ -243,13 +305,13 @@ namespace sd {
                          assignment.tensors_by_backend[i].size(),
                          assignment.bytes_by_backend[i] / (1024.0 * 1024.0));
             } else {
-                LOG_DEBUG("%s graph-cut layer split: %s <- segments [%zu, %zu), %zu tensors, %.1f MB",
-                          desc,
-                          layer_split_backend_device_display_name(split_backends[i]).c_str(),
-                          first_segment,
-                          last_segment,
-                          assignment.tensors_by_backend[i].size(),
-                          assignment.bytes_by_backend[i] / (1024.0 * 1024.0));
+                LOG_VERBOSE("%s graph-cut layer split: %s <- segments [%zu, %zu), %zu tensors, %.1f MB",
+                            desc,
+                            layer_split_backend_device_display_name(split_backends[i]).c_str(),
+                            first_segment,
+                            last_segment,
+                            assignment.tensors_by_backend[i].size(),
+                            assignment.bytes_by_backend[i] / (1024.0 * 1024.0));
             }
         }
     }

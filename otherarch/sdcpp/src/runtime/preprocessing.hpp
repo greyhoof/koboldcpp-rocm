@@ -1,10 +1,12 @@
 #ifndef __SD_RUNTIME_PREPROCESSING_HPP__
 #define __SD_RUNTIME_PREPROCESSING_HPP__
 
+#include "core/media.h"
+
 #include <cmath>
 #include <limits>
 
-#include "core/ggml_extend.hpp"
+#include "core/ggml_tensor_utils.h"
 
 #define M_PI_ 3.14159265358979323846f
 
@@ -93,7 +95,7 @@ static inline void preprocessing_tensor_frame_to_sd_image(const sd::Tensor<float
     }
 }
 
-static inline sd::Tensor<float> sd_image_to_preprocessing_tensor(sd_image_t image) {
+static inline sd::Tensor<float> sd_image_to_preprocessing_tensor(sd::Image image) {
     sd::Tensor<float> tensor({static_cast<int64_t>(image.width), static_cast<int64_t>(image.height), static_cast<int64_t>(image.channel), 1});
     for (uint32_t y = 0; y < image.height; ++y) {
         for (uint32_t x = 0; x < image.width; ++x) {
@@ -165,16 +167,18 @@ static inline sd::Tensor<float> convolve_tensor(const sd::Tensor<float>& input, 
     return output;
 }
 
-static inline sd::Tensor<float> grayscale_tensor(const sd::Tensor<float>& rgb_img) {
-    GGML_ASSERT(rgb_img.dim() == 4);
-    GGML_ASSERT(rgb_img.shape()[2] >= 3);
-    sd::Tensor<float> grayscale({rgb_img.shape()[0], rgb_img.shape()[1], 1, rgb_img.shape()[3]});
-    for (int64_t iy = 0; iy < rgb_img.shape()[1]; ++iy) {
-        for (int64_t ix = 0; ix < rgb_img.shape()[0]; ++ix) {
-            float r    = preprocessing_get_4d(rgb_img, ix, iy, 0, 0);
-            float g    = preprocessing_get_4d(rgb_img, ix, iy, 1, 0);
-            float b    = preprocessing_get_4d(rgb_img, ix, iy, 2, 0);
-            float gray = 0.2989f * r + 0.5870f * g + 0.1140f * b;
+static inline sd::Tensor<float> grayscale_tensor(const sd::Tensor<float>& image) {
+    GGML_ASSERT(image.dim() == 4);
+    GGML_ASSERT(image.shape()[2] >= 1);
+    sd::Tensor<float> grayscale({image.shape()[0], image.shape()[1], 1, image.shape()[3]});
+    for (int64_t iy = 0; iy < image.shape()[1]; ++iy) {
+        for (int64_t ix = 0; ix < image.shape()[0]; ++ix) {
+            float gray = preprocessing_get_4d(image, ix, iy, 0, 0);
+            if (image.shape()[2] >= 3) {
+                float g = preprocessing_get_4d(image, ix, iy, 1, 0);
+                float b = preprocessing_get_4d(image, ix, iy, 2, 0);
+                gray    = 0.2989f * gray + 0.5870f * g + 0.1140f * b;
+            }
             preprocessing_set_4d(grayscale, gray, ix, iy, 0, 0);
         }
     }
@@ -289,46 +293,6 @@ static inline void threshold_hystersis(sd::Tensor<float>* img, float high_thresh
             }
         }
     }
-}
-
-bool preprocess_canny(sd_image_t img, float high_threshold, float low_threshold, float weak, float strong, bool inverse) {
-    float kX[9] = {
-        -1, 0, 1,
-        -2, 0, 2,
-        -1, 0, 1};
-
-    float kY[9] = {
-        1, 2, 1,
-        0, 0, 0,
-        -1, -2, -1};
-
-    sd::Tensor<float> gkernel = gaussian_kernel_tensor(5);
-    sd::Tensor<float> sf_kx({3, 3, 1, 1}, std::vector<float>(kX, kX + 9));
-    sd::Tensor<float> sf_ky({3, 3, 1, 1}, std::vector<float>(kY, kY + 9));
-
-    sd::Tensor<float> image      = sd_image_to_preprocessing_tensor(img);
-    sd::Tensor<float> image_gray = grayscale_tensor(image);
-    image_gray                   = convolve_tensor(image_gray, gkernel, 2);
-    sd::Tensor<float> iX         = convolve_tensor(image_gray, sf_kx, 1);
-    sd::Tensor<float> iY         = convolve_tensor(image_gray, sf_ky, 1);
-    sd::Tensor<float> G          = tensor_hypot(iX, iY);
-    normalize_tensor(&G);
-    sd::Tensor<float> theta = tensor_arctan2(iX, iY);
-    image_gray              = non_max_supression(G, theta);
-    threshold_hystersis(&image_gray, high_threshold, low_threshold, weak, strong);
-
-    for (uint32_t iy = 0; iy < img.height; ++iy) {
-        for (uint32_t ix = 0; ix < img.width; ++ix) {
-            float gray = preprocessing_get_4d(image_gray, ix, iy, 0, 0);
-            gray       = inverse ? 1.0f - gray : gray;
-            for (uint32_t c = 0; c < img.channel; ++c) {
-                preprocessing_set_4d(image, gray, ix, iy, c, 0);
-            }
-        }
-    }
-
-    preprocessing_tensor_to_sd_image(image, img.data);
-    return true;
 }
 
 #endif  // __SD_RUNTIME_PREPROCESSING_HPP__

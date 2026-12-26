@@ -1,8 +1,11 @@
 #ifndef __SD_MODEL_TE_CLIP_HPP__
 #define __SD_MODEL_TE_CLIP_HPP__
 
-#include "core/ggml_extend.hpp"
+#include "core/ggml_extend.h"
+#include "core/ggml_runner.h"
+#include "core/util.h"
 #include "model.h"
+#include "model/common/ggml_block.hpp"
 #include "tokenizers/clip_tokenizer.h"
 
 /*================================================ FrozenCLIPEmbedder ================================================*/
@@ -32,9 +35,9 @@ public:
 
         x = fc1->forward(ctx, x);
         if (use_gelu) {
-            x = ggml_ext_gelu(ctx->ggml_ctx, x, true);
+            x = ggml_ext_gelu(ctx, x, true);
         } else {
-            x = ggml_ext_gelu_quick(ctx->ggml_ctx, x, true);
+            x = ggml_ext_gelu_quick(ctx, x, true);
         }
         x = fc2->forward(ctx, x);
         return x;
@@ -100,13 +103,13 @@ public:
                          const std::string& graph_cut_prefix = "") {
         // x: [N, n_token, d_model]
         int layer_idx = n_layer - 1;
-        // LOG_DEBUG("clip_skip %d", clip_skip);
+        // LOG_VERBOSE("clip_skip %d", clip_skip);
         if (clip_skip > 0) {
             layer_idx = n_layer - clip_skip;
         }
 
         for (int i = 0; i < n_layer; i++) {
-            // LOG_DEBUG("layer %d", i);
+            // LOG_VERBOSE("layer %d", i);
             if (i == layer_idx + 1) {
                 break;
             }
@@ -116,7 +119,7 @@ public:
             if (!graph_cut_prefix.empty()) {
                 sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".layers." + std::to_string(i), "x");
             }
-            // LOG_DEBUG("layer %d", i);
+            // LOG_VERBOSE("layer %d", i);
         }
         return x;
     }
@@ -142,6 +145,10 @@ protected:
         params["position_embedding.weight"] = ggml_new_tensor_2d(ctx, position_wtype, embed_dim, num_positions);
     }
 
+    enum ggml_op param_usage_op(const std::string& name) const override {
+        return name == "token_embedding.weight" ? GGML_OP_GET_ROWS : GGML_OP_NONE;
+    }
+
 public:
     CLIPEmbeddings(int64_t embed_dim,
                    int64_t vocab_size    = 49408,
@@ -159,7 +166,9 @@ public:
 
     ggml_tensor* forward(GGMLRunnerContext* ctx,
                          ggml_tensor* input_ids,
-                         ggml_tensor* custom_embed_weight) {
+                         ggml_tensor* custom_embed_weight,
+                         ggml_tensor* inline_vectors   = nullptr,
+                         ggml_tensor* inline_positions = nullptr) {
         // input_ids: [N, n_token]
         auto token_embed_weight    = params["token_embedding.weight"];
         auto position_embed_weight = params["position_embedding.weight"];
@@ -168,6 +177,13 @@ public:
         input_ids            = ggml_reshape_3d(ctx->ggml_ctx, input_ids, input_ids->ne[0], 1, input_ids->ne[1]);
         auto token_embedding = ggml_get_rows(ctx->ggml_ctx, custom_embed_weight != nullptr ? custom_embed_weight : token_embed_weight, input_ids);
         token_embedding      = ggml_reshape_3d(ctx->ggml_ctx, token_embedding, token_embedding->ne[0], token_embedding->ne[1], token_embedding->ne[3]);
+
+        if (inline_vectors) {
+            const int64_t tokens = token_embedding->ne[1], batch = token_embedding->ne[2];
+            token_embedding = ggml_reshape_2d(ctx->ggml_ctx, token_embedding, token_embedding->ne[0], tokens * batch);
+            token_embedding = ggml_set_rows(ctx->ggml_ctx, token_embedding, inline_vectors, inline_positions);
+            token_embedding = ggml_reshape_3d(ctx->ggml_ctx, token_embedding, token_embedding->ne[0], tokens, batch);
+        }
 
         // token_embedding + position_embedding
         auto x = ggml_add(ctx->ggml_ctx,
@@ -221,10 +237,10 @@ public:
         // concat(patch_embedding, class_embedding) + position_embedding
         ggml_tensor* patch_embedding;
         int64_t N       = pixel_values->ne[3];
-        patch_embedding = ggml_ext_conv_2d(ctx->ggml_ctx, pixel_values, patch_embed_weight, nullptr, patch_size, patch_size);  // [N, embed_dim, image_size // pacht_size, image_size // pacht_size]
-        patch_embedding = ggml_reshape_3d(ctx->ggml_ctx, patch_embedding, num_patches, embed_dim, N);                          // [N, embed_dim, num_patches]
-        patch_embedding = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, patch_embedding, 1, 0, 2, 3));                  // [N, num_patches, embed_dim]
-        patch_embedding = ggml_reshape_4d(ctx->ggml_ctx, patch_embedding, 1, embed_dim, num_patches, N);                       // [N, num_patches, embed_dim, 1]
+        patch_embedding = ggml_ext_conv_2d(ctx, pixel_values, patch_embed_weight, nullptr, patch_size, patch_size);  // [N, embed_dim, image_size // pacht_size, image_size // pacht_size]
+        patch_embedding = ggml_reshape_3d(ctx->ggml_ctx, patch_embedding, num_patches, embed_dim, N);                // [N, embed_dim, num_patches]
+        patch_embedding = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, patch_embedding, 1, 0, 2, 3));        // [N, num_patches, embed_dim]
+        patch_embedding = ggml_reshape_4d(ctx->ggml_ctx, patch_embedding, 1, embed_dim, num_patches, N);             // [N, num_patches, embed_dim, 1]
 
         ggml_tensor* class_embedding = ggml_new_tensor_2d(ctx->ggml_ctx, GGML_TYPE_F32, embed_dim, N);
         class_embedding              = ggml_repeat(ctx->ggml_ctx, class_embed_weight, class_embedding);      // [N, embed_dim]
@@ -298,16 +314,18 @@ public:
     ggml_tensor* forward(GGMLRunnerContext* ctx,
                          ggml_tensor* input_ids,
                          ggml_tensor* tkn_embeddings,
-                         ggml_tensor* mask    = nullptr,
-                         size_t max_token_idx = 0,
-                         bool return_pooled   = false,
-                         int clip_skip        = -1) {
+                         ggml_tensor* mask             = nullptr,
+                         size_t max_token_idx          = 0,
+                         bool return_pooled            = false,
+                         int clip_skip                 = -1,
+                         ggml_tensor* inline_vectors   = nullptr,
+                         ggml_tensor* inline_positions = nullptr) {
         // input_ids: [N, n_token]
         auto embeddings       = std::dynamic_pointer_cast<CLIPEmbeddings>(blocks["embeddings"]);
         auto encoder          = std::dynamic_pointer_cast<CLIPEncoder>(blocks["encoder"]);
         auto final_layer_norm = std::dynamic_pointer_cast<LayerNorm>(blocks["final_layer_norm"]);
 
-        auto x = embeddings->forward(ctx, input_ids, tkn_embeddings);  // [N, n_token, hidden_size]
+        auto x = embeddings->forward(ctx, input_ids, tkn_embeddings, inline_vectors, inline_positions);  // [N, n_token, hidden_size]
         sd::ggml_graph_cut::mark_graph_cut(x, "clip_text.prelude", "x");
         x = encoder->forward(ctx, x, mask, return_pooled ? -1 : clip_skip, "clip_text");
         if (return_pooled || with_final_ln) {
@@ -318,9 +336,9 @@ public:
             auto text_projection = params["text_projection"];
             ggml_tensor* pooled  = ggml_view_1d(ctx->ggml_ctx, x, hidden_size, x->nb[1] * max_token_idx);
             if (text_projection != nullptr) {
-                pooled = ggml_ext_linear(ctx->ggml_ctx, pooled, text_projection, nullptr);
+                pooled = ggml_ext_linear(ctx, pooled, text_projection, nullptr);
             } else {
-                LOG_DEBUG("identity projection");
+                LOG_VERBOSE("identity projection");
             }
             return pooled;  // [hidden_size, 1, 1]
         }
@@ -419,7 +437,7 @@ public:
         if (transpose_weight) {
             w = ggml_cont(ctx->ggml_ctx, ggml_transpose(ctx->ggml_ctx, w));
         }
-        return ggml_ext_linear(ctx->ggml_ctx, x, w, nullptr);
+        return ggml_ext_linear(ctx, x, w, nullptr);
     }
 };
 
@@ -467,6 +485,9 @@ struct CLIPTextModelRunner : public GGMLRunner {
     CLIPTextModel model;
 
     std::vector<float> attention_mask_vec;
+    sd::Tensor<int32_t> inline_ids_;
+    sd::Tensor<float> inline_vectors_;
+    sd::Tensor<int64_t> inline_positions_;
 
     CLIPTextModelRunner(ggml_backend_t backend,
                         const String2TensorStorage& tensor_storage_map,
@@ -502,9 +523,11 @@ struct CLIPTextModelRunner : public GGMLRunner {
                          ggml_tensor* input_ids,
                          ggml_tensor* embeddings,
                          ggml_tensor* mask,
-                         size_t max_token_idx = 0,
-                         bool return_pooled   = false,
-                         int clip_skip        = -1) {
+                         size_t max_token_idx          = 0,
+                         bool return_pooled            = false,
+                         int clip_skip                 = -1,
+                         ggml_tensor* inline_vectors   = nullptr,
+                         ggml_tensor* inline_positions = nullptr) {
         size_t N       = input_ids->ne[1];
         size_t n_token = input_ids->ne[0];
         if (input_ids->ne[0] > model.n_token) {
@@ -512,17 +535,46 @@ struct CLIPTextModelRunner : public GGMLRunner {
             input_ids = ggml_reshape_2d(ctx->ggml_ctx, input_ids, model.n_token, input_ids->ne[0] / model.n_token);
         }
 
-        return model.forward(ctx, input_ids, embeddings, mask, max_token_idx, return_pooled, clip_skip);
+        return model.forward(ctx, input_ids, embeddings, mask, max_token_idx, return_pooled, clip_skip, inline_vectors, inline_positions);
     }
 
     ggml_cgraph* build_graph(const sd::Tensor<int32_t>& input_ids_tensor,
-                             int num_custom_embeddings    = 0,
-                             void* custom_embeddings_data = nullptr,
-                             size_t max_token_idx         = 0,
-                             bool return_pooled           = false,
-                             int clip_skip                = -1) {
-        ggml_cgraph* gf        = new_graph_custom(2048);
-        ggml_tensor* input_ids = make_input(input_ids_tensor);
+                             int num_custom_embeddings          = 0,
+                             void* custom_embeddings_data       = nullptr,
+                             size_t max_token_idx               = 0,
+                             bool return_pooled                 = false,
+                             int clip_skip                      = -1,
+                             const sd::Tensor<float>* inversion = nullptr) {
+        ggml_cgraph* gf               = new_graph_custom(2048);
+        ggml_tensor* inline_vectors   = nullptr;
+        ggml_tensor* inline_positions = nullptr;
+        const auto* ids               = &input_ids_tensor;
+        if (inversion) {
+            std::vector<int64_t> positions;
+            std::vector<float> vectors;
+            for (int64_t i = 0; i < input_ids_tensor.numel(); ++i) {
+                const int row = input_ids_tensor.values()[i] - model.vocab_size;
+                if (row < 0)
+                    continue;
+                if (inversion->dim() != 2 || inversion->shape()[0] != model.hidden_size || row >= inversion->shape()[1])
+                    throw std::runtime_error("invalid inline CLIP embedding row");
+                positions.push_back(i);
+                const float* begin = inversion->data() + row * model.hidden_size;
+                vectors.insert(vectors.end(), begin, begin + model.hidden_size);
+            }
+            if (!positions.empty()) {
+                inline_ids_ = input_ids_tensor;
+                for (auto i : positions)
+                    inline_ids_.values()[i] = 0;
+                ids                 = &inline_ids_;
+                const int64_t count = positions.size();
+                inline_vectors_     = sd::Tensor<float>({model.hidden_size, count}, std::move(vectors));
+                inline_positions_   = sd::Tensor<int64_t>({count}, std::move(positions));
+                inline_vectors      = make_input(inline_vectors_);
+                inline_positions    = make_input(inline_positions_);
+            }
+        }
+        ggml_tensor* input_ids = make_input(*ids);
 
         ggml_tensor* embeddings = nullptr;
 
@@ -554,7 +606,7 @@ struct CLIPTextModelRunner : public GGMLRunner {
 
         auto runner_ctx = get_context();
 
-        ggml_tensor* hidden_states = forward(&runner_ctx, input_ids, embeddings, attention_mask, max_token_idx, return_pooled, clip_skip);
+        ggml_tensor* hidden_states = forward(&runner_ctx, input_ids, embeddings, attention_mask, max_token_idx, return_pooled, clip_skip, inline_vectors, inline_positions);
 
         ggml_build_forward_expand(gf, hidden_states);
 
@@ -568,13 +620,12 @@ struct CLIPTextModelRunner : public GGMLRunner {
                               size_t max_token_idx,
                               bool return_pooled,
                               int clip_skip,
-                              bool auto_free           = true,
-                              bool free_compute_buffer = true,
-                              bool free_compute_params = true) {
+                              bool auto_runner_end               = true,
+                              const sd::Tensor<float>* inversion = nullptr) {
         auto get_graph = [&]() -> ggml_cgraph* {
-            return build_graph(input_ids, num_custom_embeddings, custom_embeddings_data, max_token_idx, return_pooled, clip_skip);
+            return build_graph(input_ids, num_custom_embeddings, custom_embeddings_data, max_token_idx, return_pooled, clip_skip, inversion);
         };
-        auto result = GGMLRunner::compute<float>(get_graph, n_threads, auto_free, free_compute_buffer, free_compute_params);
+        auto result = GGMLRunner::compute(get_graph, n_threads, auto_runner_end);
         if (return_pooled) {
             return take_or_empty(std::move(result));
         }

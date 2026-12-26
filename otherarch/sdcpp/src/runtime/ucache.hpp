@@ -6,8 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "core/ggml_extend.hpp"
 #include "core/tensor.hpp"
+#include "core/util.h"
 #include "runtime/condition_cache_utils.hpp"
 #include "runtime/denoiser.hpp"
 
@@ -123,6 +123,31 @@ struct UCacheState {
         accumulated_error                = 0.0f;
         block_metrics.reset();
         total_active_steps = 0;
+    }
+
+    void invalidate_condition(const void* condition) {
+        cache_diffs.erase(condition);
+        if (anchor_condition != condition)
+            return;
+        anchor_condition  = nullptr;
+        initial_step      = true;
+        skip_current_step = false;
+        prev_input.clear();
+        prev_output.clear();
+        output_prev_norm                 = 0.0f;
+        has_prev_input                   = false;
+        has_prev_output                  = false;
+        has_output_prev_norm             = false;
+        has_relative_transformation_rate = false;
+        relative_transformation_rate     = 0.0f;
+        last_input_change                = 0.0f;
+        has_last_input_change            = false;
+        output_change_ema                = 0.0f;
+        has_output_change_ema            = false;
+        consecutive_skipped_steps        = 0;
+        accumulated_error                = 0.f;
+        steps_computed_since_active      = 0;
+        block_metrics.reset();
     }
 
     void init(const UCacheConfig& cfg, Denoiser* d) {

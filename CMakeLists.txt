@@ -9,7 +9,7 @@ message(STATUS "============== ============== ==============")
 
 cmake_minimum_required(VERSION 3.18) # Don't bump this version for no reason
 project("llama.cpp" C CXX)
-# HIP on Windows: xhip is required with clang++ to get __half defined
+# HIP on Windows: xhip is required for GPU translation units to get __half defined
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS 1)
@@ -23,11 +23,16 @@ set(LLAMA_NATIVE OFF)
 set(LLAMA_LTO OFF)
 set(LLAMA_GPROF OFF)
 
+# Set these to environment variables
+set(LLVM_CC "$ENV{LLVM_CC}")
+set(LLVM_CXX "$ENV{LLVM_CXX}")
+set(ROCM_CC "$ENV{ROCM_CC}")
+set(ROCM_CXX "$ENV{ROCM_CXX}")
 
-#set(LLVM_CC "C:/Program Files/LLVM/bin/clang.exe")
-#set(LLVM_CXX "C:/Program Files/LLVM/bin/clang++.exe")
-#set(ROCM_CC "C:/Program Files/AMD/ROCm/5.7/bin/clang.exe")
-#set(ROCM_CXX "C:/Program Files/AMD/ROCm/5.7/bin/clang++.exe")
+message("LLVM CC compiler: ${LLVM_CC}")
+message("LLVM CXX compiler: ${LLVM_CXX}")
+message("ROCM CC compiler: ${ROCM_CC}")
+message("ROCM CXX compiler: ${ROCM_CXX}")
 
 # instruction set specific
 option(LLAMA_AVX                    "llama: enable AVX"                                     ON)
@@ -61,8 +66,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED true)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED true)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -fms-compatibility")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -fms-compatibility")
 find_package(Threads REQUIRED)
 
 add_compile_definitions(LOG_DISABLE_LOGS)
@@ -109,6 +114,20 @@ if (LLAMA_CUBLAS)
 
         enable_language(CUDA)
 
+        message(STATUS "CUDA compiler: ${CMAKE_CUDA_COMPILER} (${CMAKE_CUDA_COMPILER_VERSION})")
+        message(STATUS "CUDA toolkit: ${CUDAToolkit_LIBRARY_ROOT} (${CUDAToolkit_VERSION})")
+        # CI can require a toolkit family independently of the runner's defaults.
+        # Toolkit discovery and Visual Studio CUDA toolset selection are separate.
+        set(KCPP_CUDA_EXPECTED_VERSION "" CACHE STRING "Required CUDA major.minor version, if specified")
+        if (KCPP_CUDA_EXPECTED_VERSION)
+            string(REGEX MATCH "^[0-9]+\\.[0-9]+" KCPP_CUDA_COMPILER_VERSION "${CMAKE_CUDA_COMPILER_VERSION}")
+            string(REGEX MATCH "^[0-9]+\\.[0-9]+" KCPP_CUDA_TOOLKIT_VERSION "${CUDAToolkit_VERSION}")
+            if (NOT KCPP_CUDA_COMPILER_VERSION VERSION_EQUAL KCPP_CUDA_EXPECTED_VERSION OR
+                NOT KCPP_CUDA_TOOLKIT_VERSION VERSION_EQUAL KCPP_CUDA_EXPECTED_VERSION)
+                message(FATAL_ERROR "Expected CUDA ${KCPP_CUDA_EXPECTED_VERSION}, but compiler is ${CMAKE_CUDA_COMPILER_VERSION} and toolkit is ${CUDAToolkit_VERSION}")
+            endif()
+        endif()
+
         add_compile_definitions(GGML_USE_LLAMAFILE)
         add_compile_definitions(GGML_USE_CUDA)
         add_compile_definitions(SD_USE_CUDA)
@@ -137,6 +156,11 @@ if (LLAMA_CUBLAS)
 
         set(LLAMA_EXTRA_LIBS ${LLAMA_EXTRA_LIBS} CUDA::cuda_driver)
 
+    # CUDA graphs are independent of whether GPU architectures were supplied.
+    if(CUDAToolkit_VERSION VERSION_GREATER 12)
+        add_compile_definitions(GGML_CUDA_USE_GRAPHS)
+    endif()
+
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # 50 == lowest CUDA 12 standard
         # 60 == f16 CUDA intrinsics
@@ -146,11 +170,9 @@ if (LLAMA_CUBLAS)
         # 80 == Ampere, asynchronous data loading, faster tensor core instructions
         message("CUDA Toolkit Version: ${CUDAToolkit_VERSION}")
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13)
-                add_compile_definitions(GGML_CUDA_USE_GRAPHS) #try enable cuda graphs on cu12 build
                 add_compile_definitions(KCPP_LIMIT_CUDA_MAX_ARCH=860)
                 set(CMAKE_CUDA_ARCHITECTURES "75-virtual;80-virtual;86-virtual") # lowest CUDA 13 standard
         elseif(CUDAToolkit_VERSION VERSION_GREATER 12)
-                add_compile_definitions(GGML_CUDA_USE_GRAPHS) #try enable cuda graphs on cu12 build
                 add_compile_definitions(KCPP_LIMIT_CUDA_MAX_ARCH=800)
                 set(CMAKE_CUDA_ARCHITECTURES "50-virtual;61-virtual;75-virtual;80-virtual") # lowest CUDA 12 standard + lowest for integer intrinsics
         else()
@@ -161,6 +183,9 @@ if (LLAMA_CUBLAS)
     message(STATUS "Using CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 
     else()
+        if (KCPP_CUDA_EXPECTED_VERSION)
+            message(FATAL_ERROR "Required CUDA ${KCPP_CUDA_EXPECTED_VERSION} toolkit was not found")
+        endif()
         message(WARNING "cuBLAS not found")
     endif()
 endif()
@@ -172,7 +197,6 @@ if (LLAMA_HIPBLAS)
             OUTPUT_STRIP_TRAILING_WHITESPACE
         )
         list(APPEND CMAKE_PREFIX_PATH ${ROCM_PATH})
-        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-xhip>")
         message(STATUS "ROCM_PATH: ${ROCM_PATH}")
     else()
         list(APPEND CMAKE_PREFIX_PATH /opt/rocm)
@@ -202,7 +226,7 @@ if (LLAMA_HIPBLAS)
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
         file(GLOB SRCS "ggml/src/ggml-cuda/template-instances/mmf*.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
-        add_compile_definitions(GGML_USE_HIP GGML_USE_CUDA SD_USE_CUDA GGML_HIP_NO_VMM)
+        add_compile_definitions(GGML_USE_HIP GGML_USE_CUDA GGML_HIP_NO_VMM ENGINE_GGML_HIP_BACKEND)
 
         list(APPEND GGML_SOURCES_ROCM
             ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-f16.cu
@@ -232,7 +256,7 @@ if (LLAMA_HIPBLAS)
         endif()
 
         set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
 
         add_library(ggml-v2-rocm OBJECT ${GGML_V2_CUDA_SOURCES})
 
@@ -246,7 +270,7 @@ if (LLAMA_HIPBLAS)
             target_compile_definitions(ggml-v2-rocm PUBLIC GGML_CUDA_FORCE_DMMV)
         endif()
         set_source_files_properties(otherarch/ggml_v2-cuda.cu PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-v2-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-v2-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
 
         add_library(ggml-v3-rocm OBJECT ${GGML_V3_CUDA_SOURCES})
 
@@ -257,7 +281,7 @@ if (LLAMA_HIPBLAS)
 
         target_compile_options(ggml-v3-rocm PRIVATE -O2)
         set_source_files_properties(otherarch/ggml_v3-cuda.cu PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-v3-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-v3-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
 
         add_library(ggml-v2-legacy-rocm OBJECT ${GGML_V2_LEGACY_CUDA_SOURCES})
 
@@ -268,7 +292,16 @@ if (LLAMA_HIPBLAS)
 
         target_compile_options(ggml-v2-legacy-rocm PRIVATE -O2)
         set_source_files_properties(otherarch/ggml_v2-cuda-legacy.cu PROPERTIES LANGUAGE CXX)
-        target_link_libraries(ggml-v2-legacy-rocm PUBLIC hip::device hip::host roc::rocblas roc::hipblas)
+        target_link_libraries(ggml-v2-legacy-rocm PRIVATE hip::device PUBLIC hip::host roc::rocblas roc::hipblas)
+
+        if(WIN32)
+            foreach(target ggml-rocm ggml-v2-rocm ggml-v3-rocm ggml-v2-legacy-rocm)
+                target_include_directories(${target} BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/rocm")
+                if(MSVC)
+                    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-xhip>")
+                endif()
+            endforeach()
+        endif()
 
         if (LLAMA_STATIC)
             message(FATAL_ERROR "Static linking not supported for HIP/ROCm")
@@ -363,6 +396,10 @@ execute_process(
 if (output MATCHES "dyld-1015\.7")
     add_compile_definitions(HAVE_BUGGY_APPLE_LINKER)
 endif()
+
+# Configure the scalar-only WebP target before the architecture block below
+# adds AVX/NEON/native flags to the main KoboldCpp targets.
+add_subdirectory(vendor/tinylibwebp)
 
 # Architecture specific
 # TODO: probably these flags need to be tweaked on some architectures
@@ -481,6 +518,17 @@ endif()
 # Build libraries
 #
 
+set(GGML_SOURCES_CUDA_HOST ${GGML_SOURCES_CUDA})
+set(GGML_V2_CUDA_SOURCES_HOST ${GGML_V2_CUDA_SOURCES})
+set(GGML_V2_LEGACY_CUDA_SOURCES_HOST ${GGML_V2_LEGACY_CUDA_SOURCES})
+set(GGML_V3_CUDA_SOURCES_HOST ${GGML_V3_CUDA_SOURCES})
+if (LLAMA_HIPBLAS AND hip_FOUND AND hipblas_FOUND)
+    set(GGML_SOURCES_CUDA_HOST)
+    set(GGML_V2_CUDA_SOURCES_HOST)
+    set(GGML_V2_LEGACY_CUDA_SOURCES_HOST)
+    set(GGML_V3_CUDA_SOURCES_HOST)
+endif()
+
 add_library(ggml
             ggml/src/ggml.c
             ggml/include/ggml.h
@@ -505,6 +553,10 @@ add_library(ggml
             ggml/src/ggml-cpu/kcpp-repackmapper.cpp
             ggml/src/ggml-cpu/repack.cpp
             ggml/src/ggml-cpu/repack.h
+            ggml/src/ggml-cpu/tiled/tiled.cpp
+            ggml/src/ggml-cpu/tiled/tiled.h
+            ggml/src/ggml-cpu/tiled/tiled-kernel.cpp
+            ggml/src/ggml-cpu/tiled/tiled-kernel.h
             ggml/src/ggml-cpu/quants.c
             ggml/src/ggml-cpu/quants.h
             ggml/src/ggml-cpu/common.h
@@ -524,7 +576,7 @@ add_library(ggml
             ggml/src/ggml-rpc/transport.cpp
             ggml/include/ggml-rpc.h
             ggml/src/ggml-rpc/transport.h
-            ${GGML_SOURCES_CUDA})
+            ${GGML_SOURCES_CUDA_HOST})
 target_include_directories(ggml PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor)
 target_compile_features(ggml PUBLIC c_std_11) # don't bump
 target_link_libraries(ggml PUBLIC Threads::Threads ${LLAMA_EXTRA_LIBS})
@@ -542,8 +594,8 @@ set_target_properties(ggml_v1 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(ggml_v2
             otherarch/ggml_v2.c
             otherarch/ggml_v2.h
-            ${GGML_V2_CUDA_SOURCES}
-            ${GGML_V2_LEGACY_CUDA_SOURCES})
+            ${GGML_V2_CUDA_SOURCES_HOST}
+            ${GGML_V2_LEGACY_CUDA_SOURCES_HOST})
 target_include_directories(ggml_v2 PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor)
 target_compile_features(ggml_v2 PUBLIC c_std_11) # don't bump
 target_link_libraries(ggml_v2 PUBLIC Threads::Threads ${LLAMA_EXTRA_LIBS})
@@ -552,7 +604,7 @@ set_target_properties(ggml_v2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(ggml_v3
             otherarch/ggml_v3.c
             otherarch/ggml_v3.h
-            ${GGML_V3_CUDA_SOURCES})
+            ${GGML_V3_CUDA_SOURCES_HOST})
 target_include_directories(ggml_v3 PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor)
 target_compile_features(ggml_v3 PUBLIC c_std_11) # don't bump
 target_link_libraries(ggml_v3 PUBLIC Threads::Threads ${LLAMA_EXTRA_LIBS})
@@ -574,8 +626,13 @@ add_library(common2
             tools/mtmd/mtmd-helper.h
             tools/mtmd/mtmd-helper-gen.cpp
             tools/mtmd/mtmd-helper-common.h
-            tools/mtmd/clip.cpp
-            tools/mtmd/clip.h
+            tools/mtmd/mtmd-model.cpp
+            tools/mtmd/mtmd-subcontext.cpp
+            tools/mtmd/mtmd-graph.cpp
+            tools/mtmd/mtmd-model.h
+            tools/mtmd/mtmd-subcontext.h
+            tools/mtmd/mtmd-graph.h
+            tools/mtmd/mtmd-impl.h
             src/unicode.h
             src/unicode.cpp
             common/unicode.h
@@ -594,8 +651,10 @@ add_library(common2
             vendor/hash/sha256/sha256.c
             vendor/hash/sha256/sha256.h
             tools/mtmd/mtmd-audio.cpp
-            tools/mtmd/mtmd-audio.h)
+            tools/mtmd/mtmd-audio.h
+            vendor/wuffs/wuffs-image.c)
 target_include_directories(common2 PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./vendor/hash ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
+target_compile_definitions(common2 PRIVATE _USE_MATH_DEFINES)
 target_compile_features(common2 PUBLIC cxx_std_17) # don't bump
 target_link_libraries(common2 PRIVATE ggml ${LLAMA_EXTRA_LIBS})
 set_target_properties(common2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -606,90 +665,97 @@ else()
 endif()
 set_source_files_properties(vendor/hash/sha256/sha256.c PROPERTIES COMPILE_OPTIONS ${KCPP_HASH_NO_WARN_FLAG})
 
+file(GLOB_RECURSE SDCPP_SOURCES "otherarch/sdcpp/src/*.c" "otherarch/sdcpp/src/*.cpp")
+list(FILTER SDCPP_SOURCES EXCLUDE REGEX ".*/src/(tokenizers/vocab/vocab|convert|version)\\.cpp$")
+set(SDCPP_THIRDPARTY_SOURCES
+    otherarch/sdcpp/thirdparty/oniguruma/ascii.c
+    otherarch/sdcpp/thirdparty/oniguruma/regcomp.c
+    otherarch/sdcpp/thirdparty/oniguruma/regenc.c
+    otherarch/sdcpp/thirdparty/oniguruma/regerror.c
+    otherarch/sdcpp/thirdparty/oniguruma/regexec.c
+    otherarch/sdcpp/thirdparty/oniguruma/regparse.c
+    otherarch/sdcpp/thirdparty/oniguruma/st.c
+    otherarch/sdcpp/thirdparty/oniguruma/unicode.c
+    otherarch/sdcpp/thirdparty/oniguruma/unicode_fold1_key.c
+    otherarch/sdcpp/thirdparty/oniguruma/unicode_fold2_key.c
+    otherarch/sdcpp/thirdparty/oniguruma/unicode_fold3_key.c
+    otherarch/sdcpp/thirdparty/oniguruma/unicode_unfold_key.c
+    otherarch/sdcpp/thirdparty/oniguruma/utf8.c
+    otherarch/sdcpp/thirdparty/utf8proc/utf8proc.c
+    otherarch/sdcpp/thirdparty/zip.c)
+
+# api_templates.h is generated from the .dgl templates at configure time,
+# mirroring the upstream stable-diffusion.cpp CMakeLists.txt rule.
+# Same output as otherarch/sdcpp/api_templates_gen.sh.
+file(GLOB SDCPP_API_TEMPLATES CONFIGURE_DEPENDS "otherarch/sdcpp/src/api/templates/*.dgl")
+set(SD_API_TEMPLATE_CONTENT "#ifndef __SD_API_TEMPLATES_H__\n#define __SD_API_TEMPLATES_H__\n#include <map>\n#include <string>\n#include <string_view>\nnamespace sd::api::templates {\ninline const std::map<std::string, std::string_view> sources = {\n")
+foreach(SDCPP_API_TEMPLATE IN LISTS SDCPP_API_TEMPLATES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SDCPP_API_TEMPLATE}")
+    get_filename_component(SDCPP_API_TEMPLATE_NAME "${SDCPP_API_TEMPLATE}" NAME_WE)
+    file(READ "${SDCPP_API_TEMPLATE}" SDCPP_API_TEMPLATE_TEXT)
+    string(APPEND SD_API_TEMPLATE_CONTENT "{\"${SDCPP_API_TEMPLATE_NAME}\", R\"SD_DGL(${SDCPP_API_TEMPLATE_TEXT})SD_DGL\"},\n")
+endforeach()
+string(APPEND SD_API_TEMPLATE_CONTENT "};\n}\n#endif\n")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/generated/api_templates.h" CONTENT "${SD_API_TEMPLATE_CONTENT}")
+
 add_library(sdtype_adapter
+            kcpp_src/model_file_probe.cpp
+            kcpp_src/sdcpp_gguf_tokenizer.cpp
+            otherarch/sdcpp/kcpp_media.cpp
             otherarch/sdcpp/sdtype_adapter.cpp
-            otherarch/sdcpp/src/core/ggml_graph_cut.cpp
-            otherarch/sdcpp/src/core/ggml_graph_cut.h
-            otherarch/sdcpp/examples/cli/image_metadata.cpp
-            otherarch/sdcpp/src/model_manager.cpp
-            otherarch/sdcpp/src/model_manager.h
-            otherarch/sdcpp/src/extensions/pulid_extension.cpp
-            otherarch/sdcpp/src/model_loader.cpp
-            otherarch/sdcpp/src/extensions/photomaker_extension.cpp
-            otherarch/sdcpp/src/runtime/sample-cache.cpp
-            otherarch/sdcpp/src/core/util.cpp
-            otherarch/sdcpp/src/name_conversion.cpp
-            otherarch/sdcpp/src/upscaler.cpp
-            otherarch/sdcpp/src/runtime/guidance.cpp
-            otherarch/sdcpp/src/runtime/guidance.h
-            otherarch/sdcpp/src/runtime/imatrix.cpp
-            otherarch/sdcpp/src/runtime/imatrix.h
-            otherarch/sdcpp/src/stable-diffusion.cpp
-            otherarch/sdcpp/thirdparty/zip.c
-            otherarch/sdcpp/src/model_io/gguf_io.cpp
-            otherarch/sdcpp/src/model_io/pickle_io.cpp
-            otherarch/sdcpp/src/model_io/safetensors_io.cpp
-            otherarch/sdcpp/src/model_io/torch_legacy_io.cpp
-            otherarch/sdcpp/src/model_io/torch_zip_io.cpp
-            otherarch/sdcpp/src/tokenizers/bpe_tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/clip_tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/mistral_tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/qwen2_tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/t5_unigram_tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/gemma_tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/gpt_oss_tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/tokenizer.cpp
-            otherarch/sdcpp/src/tokenizers/tokenize_util.cpp
-            otherarch/sdcpp/src/core/backend_fit.cpp
-            otherarch/sdcpp/src/core/layer_split_partition.cpp
-            otherarch/sdcpp/src/core/ggml_extend_backend.cpp)
-target_include_directories(sdtype_adapter PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/include ./otherarch/sdcpp/src ./otherarch/sdcpp/examples ./tools ./common)
+            ${SDCPP_SOURCES}
+            ${SDCPP_THIRDPARTY_SOURCES})
+target_include_directories(sdtype_adapter PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/include ./otherarch/sdcpp/src "${CMAKE_BINARY_DIR}/generated" ./otherarch/sdcpp/examples ./otherarch/sdcpp/thirdparty/oniguruma ./otherarch/sdcpp/thirdparty/utf8proc ./tools ./common)
+target_compile_definitions(sdtype_adapter PRIVATE ONIG_STATIC UTF8PROC_STATIC SD_USE_UPSTREAM_GGML)
 target_compile_features(sdtype_adapter PUBLIC cxx_std_17) # don't bump
-target_link_libraries(sdtype_adapter PRIVATE common2 ggml ${LLAMA_EXTRA_LIBS})
+target_link_libraries(sdtype_adapter PRIVATE common2 ggml tinylibwebp ${LLAMA_EXTRA_LIBS})
 set_target_properties(sdtype_adapter PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_subdirectory(otherarch/audiocpp)
 
 add_library(whisper_adapter
             otherarch/whispercpp/whisper_adapter.cpp)
-target_include_directories(whisper_adapter PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/whispercpp ./tools ./common)
+target_include_directories(whisper_adapter PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/whispercpp ./tools ./common)
 target_compile_features(whisper_adapter PUBLIC cxx_std_17) # don't bump
-target_link_libraries(whisper_adapter PRIVATE common2 ggml ${LLAMA_EXTRA_LIBS})
+target_link_libraries(whisper_adapter PRIVATE common2 ggml audiocpp ${LLAMA_EXTRA_LIBS})
 set_target_properties(whisper_adapter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(music_adapter
             otherarch/acestep/music_adapter.cpp)
-target_include_directories(music_adapter PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/acestep ./tools ./common)
+target_include_directories(music_adapter PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/acestep ./tools ./common)
 target_compile_features(music_adapter PUBLIC cxx_std_17) # don't bump
-target_link_libraries(music_adapter PRIVATE common2 ggml ${LLAMA_EXTRA_LIBS})
+target_link_libraries(music_adapter PRIVATE common2 ggml audiocpp ${LLAMA_EXTRA_LIBS})
 set_target_properties(music_adapter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(tts_adapter
             otherarch/tts_adapter.cpp)
-target_include_directories(tts_adapter PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/ttscpp/include ./otherarch/ttscpp/src ./otherarch/qwen3tts ./tools ./common)
+target_include_directories(tts_adapter PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/ttscpp/include ./otherarch/ttscpp/src ./otherarch/qwen3tts ./tools ./common ./tools/mtmd)
 target_compile_features(tts_adapter PUBLIC cxx_std_17) # don't bump
-target_link_libraries(tts_adapter PRIVATE common2 ggml ${LLAMA_EXTRA_LIBS})
+target_link_libraries(tts_adapter PRIVATE common2 ggml audiocpp ${LLAMA_EXTRA_LIBS})
 set_target_properties(tts_adapter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(embeddings_adapter
             otherarch/embeddings_adapter.cpp)
-target_include_directories(embeddings_adapter PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./tools ./common)
+target_include_directories(embeddings_adapter PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./tools ./common)
 target_compile_features(embeddings_adapter PUBLIC cxx_std_17) # don't bump
 target_link_libraries(embeddings_adapter PRIVATE common2 ggml ${LLAMA_EXTRA_LIBS})
 set_target_properties(embeddings_adapter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(gpttype_adapter
-            gpttype_adapter.cpp
+            kcpp_src/gpttype_adapter.cpp
             src/llama.cpp
             common/chat.cpp
-            src/llama-model.cpp)
-target_include_directories(gpttype_adapter PUBLIC . ./src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
+            src/llama-model.cpp
+            common/chat-tts-norm.cpp)
+target_include_directories(gpttype_adapter PUBLIC . ./kcpp_src ./src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
 target_compile_features(gpttype_adapter PUBLIC cxx_std_17) # don't bump
-target_link_libraries(gpttype_adapter PRIVATE common2 ggml ggml_v1 ggml_v2 ggml_v3 ${LLAMA_EXTRA_LIBS})
+target_link_libraries(gpttype_adapter PRIVATE common2 ggml ggml_v1 ggml_v2 ggml_v3 tinylibwebp ${LLAMA_EXTRA_LIBS})
 set_target_properties(gpttype_adapter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 if (LLAMA_CUBLAS)
     set(TARGET koboldcpp_cublas)
-    add_library(${TARGET} SHARED expose.cpp expose.h kcpp_backend.cpp kcpp_backend.h)
-    target_include_directories(${TARGET} PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
+    add_library(${TARGET} SHARED kcpp_src/expose.cpp kcpp_src/expose.h kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h)
+    target_include_directories(${TARGET} PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
     target_compile_features(${TARGET} PUBLIC cxx_std_17) # don't bump
     set_target_properties(${TARGET} PROPERTIES PREFIX "")
     set_target_properties(${TARGET} PROPERTIES OUTPUT_NAME "koboldcpp_cublas")
@@ -708,18 +774,18 @@ endif()
 
 if (LLAMA_HIPBLAS)
     set(TARGET koboldcpp_hipblas)
-    add_library(${TARGET} SHARED expose.cpp expose.h kcpp_backend.cpp kcpp_backend.h)
+    add_library(${TARGET} SHARED kcpp_src/expose.cpp kcpp_src/expose.h kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h)
     # Set ROCm compilers for koboldcpp_hipblas
     set_property(TARGET ${TARGET} PROPERTY C_STANDARD 11)
     set_property(TARGET ${TARGET} PROPERTY CXX_STANDARD 17)
     set_property(TARGET ${TARGET} PROPERTY C_COMPILER ${LLVM_CC})
     set_property(TARGET ${TARGET} PROPERTY CXX_COMPILER ${LLVM_CXX})
-    target_include_directories(${TARGET} PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
+    target_include_directories(${TARGET} PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
     target_compile_features(${TARGET} PUBLIC cxx_std_17) # don't bump
     set_target_properties(${TARGET} PROPERTIES PREFIX "")
     set_target_properties(${TARGET} PROPERTIES OUTPUT_NAME "koboldcpp_hipblas")
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_link_libraries(${TARGET} PRIVATE Threads::Threads ggml ggml_v1 ggml_v2 ggml_v3 common2 gpttype_adapter whisper_adapter music_adapter tts_adapter embeddings_adapter sdtype_adapter ${LLAMA_EXTRA_LIBS})
+    target_link_libraries(${TARGET} PUBLIC Threads::Threads ggml ggml_v1 ggml_v2 ggml_v3 common2 gpttype_adapter whisper_adapter music_adapter tts_adapter embeddings_adapter sdtype_adapter ${LLAMA_EXTRA_LIBS})
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
     add_custom_command(

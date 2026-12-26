@@ -4,31 +4,28 @@
 #include <cmath>
 #include <codecvt>
 #include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <locale>
+#include <new>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+#include "core/ggml_tensor_utils.h"
+#include "core/option_types.h"
 #include "runtime/preprocessing.hpp"
-
-#include <inttypes.h>
-#include <cinttypes>
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/sysctl.h>
 #include <sys/types.h>
-#endif
-
-#if !defined(_WIN32)
-#include <sys/ioctl.h>
-#include <unistd.h>
 #endif
 
 #include "ggml-backend.h"
@@ -65,17 +62,49 @@ void replace_all_chars(std::string& str, char target, char replacement) {
     }
 }
 
+std::string escape_newlines(const std::string& text) {
+    std::string escaped;
+    escaped.reserve(text.size());
+    for (char ch : text) {
+        if (ch == '\n') {
+            escaped += "\\n";
+        } else if (ch == '\r') {
+            escaped += "\\r";
+        } else {
+            escaped += ch;
+        }
+    }
+    return escaped;
+}
+
+std::string sd_vformat(const char* fmt, va_list ap) {
+    char small[128];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int size = vsnprintf(small, sizeof small, fmt, ap);
+    if (size < 0) {
+        va_end(ap2);
+        return {};
+    }
+    size_t needed = (size_t)size;
+    if (needed < sizeof small) {
+        va_end(ap2);
+        return std::string(small, needed);
+    }
+    std::string out(needed, '\0');
+    int size2 = vsnprintf(out.data(), needed + 1, fmt, ap2);
+    va_end(ap2);
+    if (size2 < 0)
+        out.clear();
+    return out;
+}
+
 std::string sd_format(const char* fmt, ...) {
     va_list ap;
-    va_list ap2;
     va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int size = vsnprintf(nullptr, 0, fmt, ap);
-    std::vector<char> buf(size + 1);
-    int size2 = vsnprintf(buf.data(), size + 1, fmt, ap2);
-    va_end(ap2);
+    std::string result = sd_vformat(fmt, ap);
     va_end(ap);
-    return std::string(buf.data(), size);
+    return result;
 }
 
 int round_up_to(int value, int base) {
@@ -94,18 +123,13 @@ int round_up_to(int value, int base) {
 #include <windows.h>
 
 bool file_exists(const std::string& filename) {
-    DWORD attributes = GetFileAttributesA(filename.c_str());
+    DWORD attributes = GetFileAttributesW(std::filesystem::u8path(filename).c_str());
     return (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY));
 }
 
 bool is_directory(const std::string& path) {
-    DWORD attributes = GetFileAttributesA(path.c_str());
+    DWORD attributes = GetFileAttributesW(std::filesystem::u8path(path).c_str());
     return (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY));
-}
-
-std::string sd_get_u8path(const std::string& file_path)
-{
-    return std::filesystem::u8path(file_path).string();
 }
 
 class MmapWrapperImpl : public MmapWrapper {
@@ -128,8 +152,8 @@ std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bo
     void* mapped_data = nullptr;
     size_t file_size  = 0;
 
-    HANDLE file_handle = CreateFileA(
-        filename.c_str(),
+    HANDLE file_handle = CreateFileW(
+        std::filesystem::u8path(filename).c_str(),
         GENERIC_READ,
         FILE_SHARE_READ,
         nullptr,
@@ -186,11 +210,6 @@ bool file_exists(const std::string& filename) {
 bool is_directory(const std::string& path) {
     struct stat buffer;
     return (stat(path.c_str(), &buffer) == 0 && S_ISDIR(buffer.st_mode));
-}
-
-std::string sd_get_u8path(const std::string& file_path)
-{
-    return std::filesystem::path(file_path).string();
 }
 
 struct MmapFlags {
@@ -323,7 +342,7 @@ int32_t sd_get_num_physical_cores() {
     // enumerate the set of thread siblings, num entries is num cores
     std::unordered_set<std::string> siblings;
     for (uint32_t cpu = 0; cpu < UINT32_MAX; ++cpu) {
-        std::ifstream thread_siblings("/sys/devices/system/cpu" + std::to_string(cpu) + "/topology/thread_siblings");
+        std::ifstream thread_siblings("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings");
         if (!thread_siblings.is_open()) {
             break;  // no more cpus
         }
@@ -353,16 +372,6 @@ int32_t sd_get_num_physical_cores() {
     return n_threads > 0 ? (n_threads <= 4 ? n_threads : n_threads / 2) : 4;
 }
 
-static sd_progress_cb_t sd_progress_cb = nullptr;
-void* sd_progress_cb_data              = nullptr;
-
-static sd_preview_cb_t sd_preview_cb = nullptr;
-static void* sd_preview_cb_data      = nullptr;
-preview_t sd_preview_mode            = PREVIEW_NONE;
-int sd_preview_interval              = 1;
-bool sd_preview_denoised             = true;
-bool sd_preview_noisy                = false;
-
 static sd_graph_eval_callback_t sd_backend_eval_cb = nullptr;
 static void* sd_backend_eval_cb_data               = nullptr;
 
@@ -379,18 +388,6 @@ std::string utf32_to_utf8(const std::u32string& utf32_str) {
 std::u32string unicode_value_to_utf32(int unicode_value) {
     std::u32string utf32_string = {static_cast<char32_t>(unicode_value)};
     return utf32_string;
-}
-
-static std::string sd_basename(const std::string& path) {
-    size_t pos = path.find_last_of('/');
-    if (pos != std::string::npos) {
-        return path.substr(pos + 1);
-    }
-    pos = path.find_last_of('\\');
-    if (pos != std::string::npos) {
-        return path.substr(pos + 1);
-    }
-    return path;
 }
 
 std::string path_join(const std::string& p1, const std::string& p2) {
@@ -427,12 +424,41 @@ std::vector<std::string> split_string(const std::string& str, char delimiter) {
 }
 
 ggml_type sd_type_to_ggml_type(sd_type_t sdtype) {
+    if (sdtype == SD_TYPE_F8_E4M3 || sdtype == SD_TYPE_F8_E5M2) {
+#ifndef SD_USE_UPSTREAM_GGML
+        return sdtype == SD_TYPE_F8_E4M3 ? GGML_TYPE_F8_E4M3 : GGML_TYPE_F8_E5M2;
+#else
+        return GGML_TYPE_COUNT;
+#endif
+    }
     const int type_value = static_cast<int>(sdtype);
-    if (type_value < std::min<int>(SD_TYPE_COUNT, GGML_TYPE_COUNT)) {
+    if (type_value >= 0 && type_value < std::min<int>(SD_TYPE_COUNT, GGML_TYPE_COUNT)) {
         return static_cast<ggml_type>(type_value);
     } else {
         return GGML_TYPE_COUNT;
     }
+}
+
+bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules) {
+    if (type != SD_TYPE_COUNT && sd_type_to_ggml_type(type) == GGML_TYPE_COUNT) {
+        LOG_ERROR("weight type %s is not supported by this ggml build", sd_type_name(type));
+        return false;
+    }
+#ifdef SD_USE_UPSTREAM_GGML
+    for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
+        const auto pos = rule.find('=');
+        if (pos != std::string::npos) {
+            const auto name = rule.substr(pos + 1);
+            if (name == "f8_e4m3" || name == "f8_e5m2") {
+                LOG_ERROR("FP8 is not supported by this ggml build (tensor type rule '%s')", rule.c_str());
+                return false;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(tensor_type_rules);
+#endif
+    return true;
 }
 
 KeyValueArgs parse_key_value_args(const char* args, const char* context) {
@@ -517,82 +543,107 @@ bool parse_strict_bool(const std::string& text, bool& value) {
     return false;
 }
 
-// { kcpp
-static int sdloglevel = 0; //-1 = hide all, 0 = normal, 1 = showall
-static bool sdquiet = false;
-// } kcpp
+static thread_local sd::ProgressScope::Callbacks progress_callbacks{};
+static thread_local bool segment_progress_active = false;
+static thread_local std::shared_ptr<sd::SegmentTransferStats> segment_transfers;
 
-static std::string build_progress_bar(int step, int steps, char progress_char = '=', bool show_head = true) {
-    std::string progress = "  |";
-    int max_progress     = 50;
-    int32_t current      = 0;
-    if (steps > 0) {
-        current = (int32_t)(step * 1.f * max_progress / steps);
+bool sd::compact_segment_logs() {
+    return segment_progress_active;
+}
+
+const std::shared_ptr<sd::SegmentTransferStats>& sd::segment_transfer_stats() {
+    return segment_transfers;
+}
+
+void sd::record_weight_upload(const ggml_tensor* source, const ggml_tensor* destination) {
+    if (segment_transfers && source->buffer && destination->buffer &&
+        ggml_backend_buffer_is_host(source->buffer) &&
+        !ggml_backend_buffer_is_host(destination->buffer)) {
+        segment_transfers->upload_bytes.fetch_add(ggml_nbytes(destination), std::memory_order_relaxed);
     }
-    for (int i = 0; i < 50; i++) {
-        if (i > current) {
-            progress += " ";
-        } else if (show_head && i == current && i != max_progress - 1) {
-            progress += ">";
-        } else {
-            progress += progress_char;
+}
+
+sd::SegmentTransferScope::SegmentTransferScope(std::shared_ptr<SegmentTransferStats> stats)
+    : previous_(std::exchange(segment_transfers, std::move(stats))) {}
+
+sd::SegmentTransferScope::~SegmentTransferScope() {
+    segment_transfers = std::move(previous_);
+}
+
+sd::SegmentProgressScope::SegmentProgressScope(const char* model, size_t total, bool segmented)
+    : progress_{model, total} {
+    if (segmented && !segment_progress_active && progress_callbacks.segments) {
+        try {
+            transfers_ = std::make_shared<SegmentTransferStats>();
+        } catch (const std::bad_alloc&) {
+            return;
         }
+        segment_transfers = transfers_;
+        active_ = segment_progress_active = true;
+        notify(&progress_);
     }
-    progress += "|";
-    return progress;
 }
 
-static void print_progress_line(int step, int steps, const std::string& speed_text, char progress_char = '=', bool show_head = true) {
-    if (step == 0) {
-        return;
+sd::SegmentProgressScope::~SegmentProgressScope() {
+    if (active_) {
+        notify(nullptr);
+        segment_transfers.reset();
+        segment_progress_active = false;
     }
-    std::string progress = build_progress_bar(step, steps, progress_char, show_head);
-    const char* lf       = (step == steps ? "\n" : "");
-    printf("\r%s %i/%i - %s\033[K%s", progress.c_str(), step, steps, speed_text.c_str(), lf);
-    fflush(stdout);  // for linux
 }
-void pretty_progress(int step, int steps, float time) {
-    if (sd_progress_cb) {
-        sd_progress_cb(step, steps, time, sd_progress_cb_data);
-        return;
+
+void sd::SegmentProgressScope::notify(const SegmentProgress* progress, const SegmentSummary* summary) const noexcept {
+    try {
+        progress_callbacks.segments(progress, summary, progress_callbacks.data);
+    } catch (...) {
+        // A console or summary failure must not interrupt graph execution.
     }
-    if (step == 0) {
-        return;
+}
+
+void sd::SegmentProgressScope::weights_ready(size_t completed) {
+    if (active_) {
+        progress_.weights_ready = completed;
+        notify(&progress_);
     }
-    if(sdloglevel<0 || sdquiet)
-    {
-        return;
+}
+
+void sd::SegmentProgressScope::computed(size_t completed) {
+    if (active_) {
+        progress_.computed = completed;
+        notify(&progress_);
     }
-    const char* unit = "s/it";
-    float speed      = time;
-    if (speed < 1.0f && speed > 0.f) {
-        speed = 1.0f / speed;
-        unit  = "it/s";
+}
+
+void sd::SegmentProgressScope::finish() {
+    if (active_) {
+        const SegmentSummary summary{
+            transfers_->file_bytes.load(std::memory_order_relaxed),
+            transfers_->upload_bytes.load(std::memory_order_relaxed)};
+        notify(&progress_, &summary);
     }
-    print_progress_line(step, steps, sd_format("%.2f%s", speed, unit));
+}
+
+void report_tile_progress(int completed, int total, float seconds) {
+    if (progress_callbacks.tiles)
+        progress_callbacks.tiles(completed, total, seconds, progress_callbacks.data);
+    else
+        pretty_console_progress(completed, total, seconds);
+}
+
+sd::ProgressScope::ProgressScope(Callbacks callbacks)
+    : previous_(progress_callbacks) {
+    progress_callbacks = callbacks;
+}
+
+sd::ProgressScope::~ProgressScope() {
+    progress_callbacks = previous_;
 }
 
 void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
-    if (sd_progress_cb) {
-        float time = elapsed_seconds / (step + 1e-6f);
-        sd_progress_cb(step, steps, time, sd_progress_cb_data);
-        return;
-    }
-    if (step == 0) {
-        return;
-    }
-
-    double bytes_per_second = 0.0;
-    if (elapsed_seconds > 0.0f) {
-        bytes_per_second = bytes_processed / (double)elapsed_seconds;
-    }
-
-    double speed_mb = bytes_per_second / (1024.0 * 1024.0);
-    if (speed_mb >= 1024.0) {
-        print_progress_line(step, steps, sd_format("%.2fGB/s", speed_mb / 1024.0), '#', false);
-    } else {
-        print_progress_line(step, steps, sd_format("%.2fMB/s", speed_mb), '#', false);
-    }
+    if (progress_callbacks.loading)
+        progress_callbacks.loading(step, steps, bytes_processed, elapsed_seconds, progress_callbacks.data);
+    else if (!sd::compact_segment_logs())
+        pretty_console_bytes_progress(step, steps, bytes_processed, elapsed_seconds);
 }
 
 std::string ltrim(const std::string& s) {
@@ -613,84 +664,9 @@ std::string trim(const std::string& s) {
     return rtrim(ltrim(s));
 }
 
-static sd_log_cb_t sd_log_cb = nullptr;
-void* sd_log_cb_data         = nullptr;
-
-#define LOG_BUFFER_SIZE 4096
-
-void log_message(const char* format, ...) {
-    if (sdloglevel>0) {
-        printf("\n");
-        va_list args;
-        va_start(args, format);
-        vprintf(format, args);
-        va_end(args);
-        fflush(stdout);
-    }
-}
-
-void log_printf(sd_log_level_t level, const char* file, int line, const char* format, ...) {
-    va_list args;
-    va_start(args, format);
-
-    static char log_buffer[LOG_BUFFER_SIZE + 1];
-    int written = snprintf(log_buffer, LOG_BUFFER_SIZE, "%s:%-4d - ", sd_basename(file).c_str(), line);
-
-    if (written >= 0 && written < LOG_BUFFER_SIZE) {
-        vsnprintf(log_buffer + written, LOG_BUFFER_SIZE - written, format, args);
-    }
-    size_t len = strlen(log_buffer);
-    if (log_buffer[len - 1] != '\n') {
-        strncat(log_buffer, "\n", LOG_BUFFER_SIZE - len);
-    }
-
-    if (sd_log_cb) {
-        sd_log_cb(level, log_buffer, sd_log_cb_data);
-    }
-
-    va_end(args);
-}
-
-void sd_set_log_callback(sd_log_cb_t cb, void* data) {
-    sd_log_cb      = cb;
-    sd_log_cb_data = data;
-}
-void sd_set_progress_callback(sd_progress_cb_t cb, void* data) {
-    sd_progress_cb      = cb;
-    sd_progress_cb_data = data;
-}
-void sd_set_preview_callback(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data) {
-    sd_preview_cb       = cb;
-    sd_preview_cb_data  = data;
-    sd_preview_mode     = mode;
-    sd_preview_interval = interval;
-    sd_preview_denoised = denoised;
-    sd_preview_noisy    = noisy;
-}
-
 void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data) {
     sd_backend_eval_cb      = cb;
     sd_backend_eval_cb_data = data;
-}
-
-sd_preview_cb_t sd_get_preview_callback() {
-    return sd_preview_cb;
-}
-void* sd_get_preview_callback_data() {
-    return sd_preview_cb_data;
-}
-
-preview_t sd_get_preview_mode() {
-    return sd_preview_mode;
-}
-int sd_get_preview_interval() {
-    return sd_preview_interval;
-}
-bool sd_should_preview_denoised() {
-    return sd_preview_denoised;
-}
-bool sd_should_preview_noisy() {
-    return sd_preview_noisy;
 }
 
 sd_graph_eval_callback_t sd_get_backend_eval_callback() {
@@ -701,14 +677,7 @@ void* sd_get_backend_eval_callback_data() {
     return sd_backend_eval_cb_data;
 }
 
-sd_progress_cb_t sd_get_progress_callback() {
-    return sd_progress_cb;
-}
-void* sd_get_progress_callback_data() {
-    return sd_progress_cb_data;
-}
-
-sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
+sd::Image tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
     const auto& shape = tensor.shape();
     GGML_ASSERT(shape.size() == 4 || shape.size() == 5);
     int width     = static_cast<int>(shape[0]);
@@ -725,7 +694,7 @@ sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) 
     };
 }
 
-sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
+sd::Tensor<float> sd_image_to_tensor(sd::Image image,
                                      int target_width,
                                      int target_height,
                                      bool scale) {
@@ -733,13 +702,11 @@ sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
                                                  static_cast<int64_t>(image.height),
                                                  static_cast<int64_t>(image.channel),
                                                  1});
-    for (uint32_t iw = 0; iw < image.width; ++iw) {
-        for (uint32_t ih = 0; ih < image.height; ++ih) {
-            for (uint32_t ic = 0; ic < image.channel; ++ic) {
-                tensor.index(iw, ih, ic, 0) = sd_image_get_f32(image, iw, ih, ic, scale);
-            }
-        }
-    }
+    const int64_t pixels     = int64_t(image.width) * image.height;
+    sd::tensor_for_each(tensor.numel(), [&](int64_t i) {
+        float value      = image.data[(i % pixels) * image.channel + i / pixels];
+        tensor.data()[i] = scale ? value / 255.f : value;
+    });
     if (target_width >= 0 && target_height >= 0 &&
         (tensor.shape()[0] != target_width || tensor.shape()[1] != target_height)) {
         tensor = sd::ops::interpolate(tensor,
@@ -749,6 +716,47 @@ sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
                                        tensor.shape()[3]});
     }
     return tensor;
+}
+
+bool sd::preprocess_canny(sd::Image img, float high_threshold, float low_threshold, float weak, float strong, bool inverse) {
+    float kX[9] = {
+        -1, 0, 1,
+        -2, 0, 2,
+        -1, 0, 1};
+
+    float kY[9] = {
+        1, 2, 1,
+        0, 0, 0,
+        -1, -2, -1};
+
+    sd::Tensor<float> gkernel = gaussian_kernel_tensor(5);
+    sd::Tensor<float> sf_kx({3, 3, 1, 1}, std::vector<float>(kX, kX + 9));
+    sd::Tensor<float> sf_ky({3, 3, 1, 1}, std::vector<float>(kY, kY + 9));
+
+    sd::Tensor<float> image      = sd_image_to_preprocessing_tensor(img);
+    sd::Tensor<float> image_gray = grayscale_tensor(image);
+    image_gray                   = convolve_tensor(image_gray, gkernel, 2);
+    sd::Tensor<float> iX         = convolve_tensor(image_gray, sf_kx, 1);
+    sd::Tensor<float> iY         = convolve_tensor(image_gray, sf_ky, 1);
+    sd::Tensor<float> G          = tensor_hypot(iX, iY);
+    normalize_tensor(&G);
+    sd::Tensor<float> theta = tensor_arctan2(iX, iY);
+    image_gray              = non_max_supression(G, theta);
+    threshold_hystersis(&image_gray, high_threshold, low_threshold, weak, strong);
+
+    const uint32_t color_channels = img.channel == 2 || img.channel == 4 ? img.channel - 1 : img.channel;
+    for (uint32_t iy = 0; iy < img.height; ++iy) {
+        for (uint32_t ix = 0; ix < img.width; ++ix) {
+            float gray = preprocessing_get_4d(image_gray, ix, iy, 0, 0);
+            gray       = inverse ? 1.0f - gray : gray;
+            for (uint32_t c = 0; c < color_channels; ++c) {
+                preprocessing_set_4d(image, gray, ix, iy, c, 0);
+            }
+        }
+    }
+
+    preprocessing_tensor_to_sd_image(image, img.data);
+    return true;
 }
 
 // Constants for means and std
@@ -767,6 +775,13 @@ sd::Tensor<float> clip_preprocess(const sd::Tensor<float>& image, int target_wid
 
     int64_t resized_width  = static_cast<int64_t>(scale * static_cast<float>(image.shape()[0]));
     int64_t resized_height = static_cast<int64_t>(scale * static_cast<float>(image.shape()[1]));
+
+    // The resized image must cover the crop window. Floating-point rounding can
+    // leave a side one pixel short of the crop target (e.g. 730 -> 735.999...
+    // -> 735 after truncation), so clamp to keep the center crop in bounds.
+    // Truncation is otherwise preserved to avoid changing existing results.
+    resized_width  = std::max<int64_t>(resized_width, target_width);
+    resized_height = std::max<int64_t>(resized_height, target_height);
 
     sd::Tensor<float> resized = sd::ops::interpolate(
         image,
@@ -834,7 +849,11 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
     float round_bracket_multiplier  = 1.1f;
     float square_bracket_multiplier = 1 / 1.1f;
 
-    std::regex re_attention(R"(\\\(|\\\)|\\\[|\\\]|\\\\|\\|\(|\[|:([+-]?[.\d]+)\)|\)|\]|\bBREAK\b|[^\\()\[\]:B]+|:|\bB)");
+    // libstdc++ std::regex recurses per matched character, so unbounded runs
+    // overflow the stack. Split runs are merged back below.
+    const int max_plain_text_run = 1024;
+    std::regex re_attention(R"(\\\(|\\\)|\\\[|\\\]|\\\\|\\|\(|\[|\)|\]|\bBREAK\b|[^\\()\[\]:B]{1,)" +
+                            std::to_string(max_plain_text_run) + R"(}|:|\bB)");
     std::regex re_break(R"(\s*\bBREAK\b\s*)");
 
     auto multiply_range = [&](int start_position, float multiplier) {
@@ -843,22 +862,55 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
         }
     };
 
+    // Kept out of the regex: bounding the repetition rejects valid long weights,
+    // leaving it unbounded overflows the stack.
+    auto lex_weight = [](const std::string& s, float& value) -> size_t {
+        size_t end = 0;
+        if (end < s.size() && (s[end] == '+' || s[end] == '-')) {
+            ++end;
+        }
+        while (end < s.size() && (std::isdigit((unsigned char)s[end]) || s[end] == '.')) {
+            ++end;
+        }
+        if (end >= s.size() || s[end] != ')') {
+            return 0;
+        }
+        std::string number   = s.substr(0, end);
+        char* number_end     = nullptr;
+        float parsed         = std::strtof(number.c_str(), &number_end);
+        const char* expected = number.c_str() + number.size();
+        // Without this ".", "+." and "1.2.3" would silently become weights.
+        if (number.empty() || number_end != expected || !std::isfinite(parsed)) {
+            return 0;
+        }
+        value = parsed;
+        return end + 1;
+    };
+
     std::smatch m, m2;
     std::string remaining_text = text;
 
     while (std::regex_search(remaining_text, m, re_attention)) {
         std::string text   = m[0];
-        std::string weight = m[1];
+        std::string suffix = m.suffix();
+
+        if (text == ":") {
+            float weight_value   = 1.0f;
+            size_t weight_length = lex_weight(suffix, weight_value);
+            if (weight_length > 0) {
+                if (!round_brackets.empty()) {
+                    multiply_range(round_brackets.back(), weight_value);
+                    round_brackets.pop_back();
+                }
+                remaining_text = suffix.substr(weight_length);
+                continue;
+            }
+        }
 
         if (text == "(") {
             round_brackets.push_back((int)res.size());
         } else if (text == "[") {
             square_brackets.push_back((int)res.size());
-        } else if (!weight.empty()) {
-            if (!round_brackets.empty()) {
-                multiply_range(round_brackets.back(), std::stof(weight));
-                round_brackets.pop_back();
-            }
         } else if (text == ")" && !round_brackets.empty()) {
             multiply_range(round_brackets.back(), round_bracket_multiplier);
             round_brackets.pop_back();
@@ -873,7 +925,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
             res.push_back({text, 1.0f});
         }
 
-        remaining_text = m.suffix();
+        remaining_text = suffix;
     }
 
     for (int pos : round_brackets) {
@@ -900,18 +952,6 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
 
     return res;
 }
-#include "kcpp_sd_extensions.h"
-
-void kcpp_sd::set_sd_quiet(bool quiet)
-{
-    sdquiet = quiet;
-}
-
-void kcpp_sd::set_sd_log_level(int log)
-{
-    sdloglevel = log;
-}
-
 
 static size_t get_utf8_char_len(char c) {
     unsigned char uc = static_cast<unsigned char>(c);

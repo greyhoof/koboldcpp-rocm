@@ -6,8 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "core/ggml_extend.hpp"
 #include "core/tensor.hpp"
+#include "core/util.h"
 #include "runtime/condition_cache_utils.hpp"
 #include "runtime/denoiser.hpp"
 
@@ -66,6 +66,26 @@ struct EasyCacheState {
         has_last_input_change            = false;
         total_steps_skipped              = 0;
         current_step_index               = -1;
+    }
+
+    void invalidate_condition(const void* condition) {
+        cache_diffs.erase(condition);
+        if (anchor_condition != condition)
+            return;
+        anchor_condition  = nullptr;
+        initial_step      = true;
+        skip_current_step = false;
+        prev_input.clear();
+        prev_output.clear();
+        output_prev_norm                 = 0.0f;
+        has_prev_input                   = false;
+        has_prev_output                  = false;
+        has_output_prev_norm             = false;
+        has_relative_transformation_rate = false;
+        relative_transformation_rate     = 0.0f;
+        cumulative_change_rate           = 0.0f;
+        last_input_change                = 0.0f;
+        has_last_input_change            = false;
     }
 
     void init(const EasyCacheConfig& cfg, Denoiser* d) {
